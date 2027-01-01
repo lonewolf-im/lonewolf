@@ -164,6 +164,14 @@ impl MucRoomWrites for RedbBackendWrite {
     }
 }
 
+pub(crate) fn room_exists(
+    rooms: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    service: &str,
+    room: &str,
+) -> Result<bool, StorageError> {
+    Ok(rooms.get((service, room)).map_err(storage_error)?.is_some())
+}
+
 fn rooms_after(
     table: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
     service: &str,

@@ -7,6 +7,10 @@ use lonewolf_auth::scram::{ScramCredentials, ScramHash, ScramVerifier};
 
 use super::{CachedRead, CachedWrite};
 use crate::account::{Account, AccountError, AccountKey, AccountReads, AccountWrites, NewAccount};
+use crate::archive::{
+    ArchiveAppend, ArchiveError, ArchiveId, ArchiveOrder, ArchivePage, ArchiveRange, ArchiveReads,
+    ArchiveUsage, ArchiveWrites, NewArchiveEntry, StoredArchiveEntry,
+};
 use crate::muc::{MucRoomError, MucRoomReads, MucRoomWrites, StoredMucAffiliation, StoredMucRoom};
 use crate::offline::{
     OfflineError, OfflinePage, OfflineReads, OfflineSequence, OfflineWrites, StoredMessage,
@@ -71,6 +75,25 @@ forward_writes! {
         fn create_account(&mut self, account: NewAccount) -> Result<(), AccountError>;
         fn delete_account(&mut self, key: &AccountKey) -> Result<(), AccountError>;
         fn replace_credentials(&mut self, key: &AccountKey, credentials: ScramCredentials) -> Result<(), AccountError>;
+    }
+}
+
+forward_reads! {
+    ArchiveReads {
+        fn archive_entry(&self, archive: &str, id: ArchiveId) -> Result<Option<StoredArchiveEntry>, ArchiveError>;
+        fn archive_page(&self, archive: &str, range: ArchiveRange<'_>, order: ArchiveOrder, limit: NonZeroUsize, max_bytes: NonZeroUsize, page: ArchivePage) -> Result<ArchivePage, ArchiveError>;
+        fn archive_bounds(&self, archive: &str, from: u64) -> Result<Option<(ArchiveId, ArchiveId)>, ArchiveError>;
+        fn archive_usage(&self, archive: &str) -> Result<Option<ArchiveUsage>, ArchiveError>;
+        fn archives_after(&self, after: Option<&str>, limit: NonZeroUsize) -> Result<Vec<(Box<str>, ArchiveUsage)>, ArchiveError>;
+        fn archive_guard_exists(&self, archive: &str) -> Result<bool, ArchiveError>;
+    }
+}
+
+forward_writes! {
+    ArchiveWrites {
+        fn append_archive_entry(&mut self, entry: &NewArchiveEntry) -> Result<ArchiveAppend, ArchiveError>;
+        fn trim_archive(&mut self, archive: &str, before: u64, max_entries: NonZeroUsize) -> Result<u32, ArchiveError>;
+        fn clear_archive(&mut self, archive: &str) -> Result<u64, ArchiveError>;
     }
 }
 

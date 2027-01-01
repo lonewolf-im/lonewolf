@@ -6,12 +6,14 @@ use std::sync::mpsc;
 use std::thread::{self, ThreadId};
 
 use futures_executor::block_on;
+use lonewolf_auth::server::ScramDecoy;
 use lonewolf_util::arena::Arena;
 use lonewolf_xmpp::jid::Jid;
 
 use super::blocklist::BlocklistCache;
-use super::{BlocklistFill, BlocklistLookup, BlocklistUpdate};
+use super::{BlocklistFill, BlocklistLookup, BlocklistUpdate, CachedStorage};
 use crate::account::{AccountKey, AccountReads, AccountWrites};
+use crate::archive::{ArchiveAppend, ArchiveError, NewArchiveEntry};
 use crate::blocking::redb::ITEMS;
 use crate::blocking::{BlockChange, BlockingReads, BlockingWrites};
 use crate::offline::{OfflineReads, OfflineWrites};
@@ -21,7 +23,10 @@ use crate::roster::{
 };
 use crate::tests::{TIMEOUT, TestResult, item, jid, key, new_account, poll};
 use crate::vcard::{VCardQuota, VCardReads, VCardWrites};
-use crate::{CommitObserver, RedbStorage, Storage, WriteTransaction};
+use crate::{
+    CommitObserver, RedbBackend, RedbBackendRead, RedbBackendWrite, RedbStorage, Storage,
+    StorageError, WriteTransaction,
+};
 
 const ALICE: &str = "alice@example.test";
 const BOB: &str = "bob@example.test";
@@ -535,6 +540,46 @@ impl CommitObserver for HeldObserver {
             .send((thread::current().id(), self.cache.epoch(), committed));
         let _ = self.release.recv_timeout(TIMEOUT);
     }
+}
+
+/// Answers an append without storing anything.
+#[derive(Clone)]
+struct OwnAppend(RedbBackend);
+
+impl Storage for OwnAppend {
+    type Read = RedbBackendRead;
+    type Write = RedbBackendWrite;
+
+    async fn begin_read(&self) -> Result<Self::Read, StorageError> {
+        self.0.begin_read().await
+    }
+
+    async fn begin_write(&self) -> Result<Self::Write, StorageError> {
+        self.0.begin_write().await
+    }
+
+    fn scram_decoy(&self) -> &ScramDecoy {
+        self.0.scram_decoy()
+    }
+
+    async fn append_archive(
+        &self,
+        _: Vec<NewArchiveEntry>,
+    ) -> Result<Vec<ArchiveAppend>, ArchiveError> {
+        Ok(vec![ArchiveAppend::TooLarge])
+    }
+}
+
+#[test]
+fn append_archive_is_left_to_the_backend() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let storage = CachedStorage {
+        backend: OwnAppend(RedbBackend::open(directory.path().join("storage.redb"))?),
+        blocklists: Arc::new(BlocklistCache::new()),
+    };
+    let outcomes = block_on(storage.append_archive(Vec::new()))?;
+    assert_eq!(outcomes, [ArchiveAppend::TooLarge]);
+    Ok(())
 }
 
 #[test]

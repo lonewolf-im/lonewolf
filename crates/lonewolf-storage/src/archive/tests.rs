@@ -1,0 +1,1279 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeSet;
+use std::num::{NonZeroU64, NonZeroUsize};
+
+use ::redb::backends::InMemoryBackend;
+use ::redb::{
+    Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    TableDefinition, TableHandle, Value,
+};
+use futures_executor::block_on;
+use prometheus_client::encoding::text::encode;
+use prometheus_client::registry::Registry;
+use uuid::{Uuid, Variant};
+
+use super::redb::{DELETED_FLOOR, ENTRIES, PEERS, USAGE};
+use super::{
+    ARCHIVE_ENTRY_OVERHEAD_BYTES, ArchiveAppend, ArchiveError, ArchiveGuard, ArchiveId,
+    ArchiveIdError, ArchiveOrder, ArchivePage, ArchiveRange, ArchiveReads, ArchiveUsage,
+    ArchiveWrites, MAX_ARCHIVE_META_BYTES, MAX_ARCHIVE_NAME_BYTES, MAX_ARCHIVE_PEER_BYTES,
+    NewArchiveEntry, StoredArchiveEntry,
+};
+use crate::account::{AccountError, AccountWrites};
+use crate::metrics::StoreMetrics;
+use crate::muc::MucRoomWrites;
+use crate::tests::{TestResult, key, new_account, write};
+use crate::{RedbBackend, RedbStorage, Storage, WriteTransaction};
+
+const ARCHIVE: &str = "a@x";
+const NEIGHBOUR: &str = "a@x.example";
+const PEER: &str = "bob@y";
+const SERVICE: &str = "rooms.x";
+const ROOM: &str = "hall";
+const ROOM_ARCHIVE: &str = "hall@rooms.x";
+
+/// The sub-millisecond part, 456 µs, is 1,867 of 4,096.
+const RECEIVED_AT: u64 = 1_700_000_000_123_456;
+const RECEIVED_MS: u64 = RECEIVED_AT / 1_000;
+const RECEIVED_POSITION: u64 = (RECEIVED_MS << 12) | 1_867;
+
+const EVERYTHING: ArchiveRange<'static> = ArchiveRange {
+    from: 0,
+    through: u64::MAX,
+    peer: None,
+};
+
+const fn count(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).unwrap()
+}
+
+const fn bytes(value: u64) -> NonZeroU64 {
+    NonZeroU64::new(value).unwrap()
+}
+
+trait Backend: Storage + AsRef<Database> {
+    fn store_metrics(&self) -> &StoreMetrics;
+
+    fn commits(&self) -> TestResult<u64> {
+        let mut registry = Registry::default();
+        let histogram = self.store_metrics().commit_duration().clone();
+        registry.register("commits", "Commits.", histogram);
+        let mut output = String::new();
+        encode(&mut output, &registry)?;
+        let count = output
+            .lines()
+            .find_map(|line| line.strip_prefix("commits_count "))
+            .ok_or("missing count")?;
+        Ok(count.parse()?)
+    }
+}
+
+impl Backend for RedbBackend {
+    fn store_metrics(&self) -> &StoreMetrics {
+        self.metrics()
+    }
+}
+
+impl Backend for RedbStorage {
+    fn store_metrics(&self) -> &StoreMetrics {
+        self.metrics()
+    }
+}
+
+fn database() -> TestResult<Database> {
+    Ok(Database::builder()
+        .set_cache_size(1024 * 1024)
+        .create_with_backend(InMemoryBackend::new())?)
+}
+
+async fn seed(storage: &impl Storage) -> TestResult {
+    write(storage, async |writer| {
+        for account in [ARCHIVE, NEIGHBOUR] {
+            writer.create_account(new_account(account, 1)?).await?;
+        }
+        writer.put_muc_room(SERVICE, ROOM, b"record").await?;
+        TestResult::Ok(())
+    })
+    .await
+}
+
+fn entry(archive: &str, payload: &str) -> TestResult<NewArchiveEntry> {
+    Ok(NewArchiveEntry {
+        archive: archive.into(),
+        guard: ArchiveGuard::Account(key(archive)?),
+        received_at: RECEIVED_AT,
+        peer: PEER.into(),
+        meta: Box::from(&b"meta"[..]),
+        payload: payload.as_bytes().into(),
+        max_bytes: NonZeroU64::MAX,
+    })
+}
+
+fn room_entry(room: &str) -> TestResult<NewArchiveEntry> {
+    Ok(NewArchiveEntry {
+        archive: format!("{room}@{SERVICE}").into(),
+        guard: ArchiveGuard::MucRoom {
+            service: SERVICE.into(),
+            room: room.into(),
+        },
+        ..entry(ARCHIVE, "groupchat")?
+    })
+}
+
+fn size(entry: &NewArchiveEntry) -> u64 {
+    ARCHIVE_ENTRY_OVERHEAD_BYTES
+        + (2 * entry.peer.len() + entry.meta.len() + entry.payload.len()) as u64
+}
+
+async fn append(storage: &impl Storage, entry: NewArchiveEntry) -> TestResult<ArchiveAppend> {
+    write(storage, async |writer| {
+        writer.append_archive_entry(&entry).await
+    })
+    .await
+}
+
+async fn trim(
+    storage: &impl Storage,
+    archive: &str,
+    before: u64,
+    max_entries: usize,
+) -> TestResult<u32> {
+    write(storage, async |writer| {
+        writer
+            .trim_archive(archive, before, count(max_entries))
+            .await
+    })
+    .await
+}
+
+async fn clear(storage: &impl Storage, archive: &str) -> TestResult<u64> {
+    write(storage, async |writer| writer.clear_archive(archive).await).await
+}
+
+fn stored_id(outcome: ArchiveAppend) -> TestResult<ArchiveId> {
+    match outcome {
+        ArchiveAppend::Stored { id, .. } => Ok(id),
+        outcome => Err(format!("entry not stored: {outcome:?}").into()),
+    }
+}
+
+async fn append_all(
+    storage: &impl Storage,
+    archive: &str,
+    payloads: &[&str],
+) -> TestResult<Vec<ArchiveId>> {
+    let mut ids = Vec::new();
+    for payload in payloads {
+        ids.push(stored_id(append(storage, entry(archive, payload)?).await?)?);
+    }
+    Ok(ids)
+}
+
+async fn page(
+    reader: &impl ArchiveReads,
+    archive: &str,
+    range: ArchiveRange<'_>,
+    order: ArchiveOrder,
+) -> TestResult<ArchivePage> {
+    limited_page(reader, archive, range, order, (usize::MAX, usize::MAX)).await
+}
+
+async fn limited_page(
+    reader: &impl ArchiveReads,
+    archive: &str,
+    range: ArchiveRange<'_>,
+    order: ArchiveOrder,
+    (limit, max_bytes): (usize, usize),
+) -> TestResult<ArchivePage> {
+    let (limit, max_bytes) = (count(limit), count(max_bytes));
+    Ok(reader
+        .archive_page(archive, range, order, limit, max_bytes, ArchivePage::new())
+        .await?)
+}
+
+fn payloads(page: &ArchivePage) -> TestResult<Vec<&str>> {
+    page.iter()
+        .map(|(header, record)| Ok(str::from_utf8(&record[header.meta_len.into()..])?))
+        .collect()
+}
+
+async fn all_payloads(storage: &impl Storage, archive: &str) -> TestResult<Vec<String>> {
+    let reader = storage.begin_read().await?;
+    let page = page(&reader, archive, EVERYTHING, ArchiveOrder::OldestFirst).await?;
+    Ok(payloads(&page)?.into_iter().map(str::to_owned).collect())
+}
+
+fn dump<K: Key + 'static, V: Value + 'static>(
+    reader: &ReadTransaction,
+    table: TableDefinition<K, V>,
+    rows: &mut Vec<String>,
+) -> TestResult {
+    for entry in reader.open_table(table)?.iter()? {
+        let (key, value) = entry?;
+        rows.push(format!("{table} {:?} {:?}", key.value(), value.value()));
+    }
+    Ok(())
+}
+
+fn rows(storage: &impl AsRef<Database>) -> TestResult<Vec<String>> {
+    let reader = storage.as_ref().begin_read()?;
+    let mut rows = Vec::new();
+    dump(&reader, ENTRIES, &mut rows)?;
+    dump(&reader, PEERS, &mut rows)?;
+    dump(&reader, USAGE, &mut rows)?;
+    dump(&reader, DELETED_FLOOR, &mut rows)?;
+    Ok(rows)
+}
+
+async fn assert_usage_matches_rows(storage: &impl Backend) -> TestResult {
+    let reader = storage.begin_read().await?;
+    let mut entries = 0;
+    let mut expected_peers = BTreeSet::new();
+    for (archive, usage) in reader.archives_after(None, NonZeroUsize::MAX).await? {
+        let page = page(&reader, &archive, EVERYTHING, ArchiveOrder::OldestFirst).await?;
+        let mut bytes = 0;
+        for (header, _) in page.iter() {
+            let stored = reader
+                .archive_entry(&archive, header.id)
+                .await?
+                .ok_or("missing entry")?;
+            let content = 2 * stored.peer.len() + stored.meta.len() + stored.payload.len();
+            bytes += ARCHIVE_ENTRY_OVERHEAD_BYTES + content as u64;
+            assert!(header.id.position() <= usage.last_position);
+            let peer = (archive.clone(), stored.peer, header.id.position());
+            expected_peers.insert(peer);
+        }
+        assert_eq!((usage.entries, usage.bytes), (page.len() as u64, bytes));
+        entries += usage.entries;
+    }
+    let raw = storage.as_ref().begin_read()?;
+    assert_eq!(raw.open_table(ENTRIES)?.len()?, entries);
+    let mut peers = BTreeSet::new();
+    for row in raw.open_table(PEERS)?.iter()? {
+        let (row, ()) = row.map(|(key, value)| (key, value.value()))?;
+        let (archive, peer, position) = row.value();
+        peers.insert((archive.into(), peer.into(), position));
+    }
+    assert_eq!(peers, expected_peers);
+    Ok(())
+}
+
+macro_rules! on_each_backend {
+    ($($name:ident),* $(,)?) => {
+        mod backend {
+            $(#[test]
+            fn $name() -> super::TestResult {
+                let storage = super::RedbBackend::new(super::database()?)?;
+                super::block_on(async {
+                    super::seed(&storage).await?;
+                    super::$name(storage).await
+                })
+            })*
+        }
+
+        mod cached {
+            $(#[test]
+            fn $name() -> super::TestResult {
+                let storage = super::RedbStorage::new(super::database()?)?;
+                super::block_on(async {
+                    super::seed(&storage).await?;
+                    super::$name(storage).await
+                })
+            })*
+        }
+    };
+}
+
+on_each_backend!(
+    positions_increase_when_receive_times_repeat_or_go_back,
+    the_last_position_cannot_be_passed,
+    archives_with_a_shared_prefix_are_independent,
+    removals_spare_an_archive_with_a_shared_prefix,
+    an_entry_is_found_only_by_its_whole_id,
+    an_entry_is_stored_only_while_its_account_exists,
+    an_entry_is_stored_only_while_its_room_exists,
+    a_full_archive_drops_its_oldest_entries,
+    an_entry_over_the_limit_is_refused_and_changes_nothing,
+    a_lowered_limit_drops_entries_until_the_new_one_fits,
+    pages_follow_the_order_and_the_bounds_of_the_range,
+    pages_stop_at_the_entry_limit_and_at_the_payload_bytes,
+    pages_of_a_peer_hold_only_its_entries,
+    bounds_are_the_first_and_the_last_entry_from_a_position,
+    trimming_removes_only_the_oldest_entries_below_the_position,
+    positions_continue_after_every_entry_is_trimmed,
+    clearing_an_archive_leaves_none_of_its_rows,
+    positions_continue_above_a_cleared_archive,
+    a_new_account_inherits_no_archive_that_was_left_for_its_address,
+    a_refused_creation_of_an_account_clears_no_archive,
+    archives_are_paged_in_name_order,
+    the_guard_of_an_archive_follows_its_record,
+    the_usage_keeps_the_guard_of_the_newest_entry,
+    a_write_transaction_reads_its_own_entries,
+    append_archive_stores_all_its_entries_in_one_commit,
+    append_archive_stores_the_other_entries_when_one_is_refused,
+    append_archive_stores_nothing_when_one_entry_fails,
+    append_archive_does_not_commit_when_no_entry_is_stored,
+    invalid_names_are_refused_by_every_operation,
+    invalid_peers_are_refused,
+    the_longest_names_are_stored,
+);
+
+async fn positions_increase_when_receive_times_repeat_or_go_back(
+    storage: impl Backend,
+) -> TestResult {
+    let mut positions = Vec::new();
+    for received_at in [
+        RECEIVED_AT,
+        RECEIVED_AT,
+        RECEIVED_AT - 5_000_000,
+        0,
+        RECEIVED_AT + 1_000,
+    ] {
+        let new = NewArchiveEntry {
+            received_at,
+            ..entry(ARCHIVE, "message")?
+        };
+        positions.push(stored_id(append(&storage, new).await?)?.position());
+    }
+    assert_eq!(
+        positions,
+        [
+            RECEIVED_POSITION,
+            RECEIVED_POSITION + 1,
+            RECEIVED_POSITION + 2,
+            RECEIVED_POSITION + 3,
+            RECEIVED_POSITION + 4_096,
+        ]
+    );
+    let usage = storage.begin_read().await?.archive_usage(ARCHIVE).await?;
+    assert_eq!(
+        usage.ok_or("missing usage")?.last_position,
+        RECEIVED_POSITION + 4_096
+    );
+    Ok(())
+}
+
+async fn the_last_position_cannot_be_passed(storage: impl Backend) -> TestResult {
+    let latest = || {
+        TestResult::Ok(NewArchiveEntry {
+            received_at: u64::MAX,
+            ..entry(ARCHIVE, "message")?
+        })
+    };
+    let first = stored_id(append(&storage, latest()?).await?)?;
+    assert_eq!(first.unix_ms(), (1 << 48) - 1);
+    let transaction = storage.as_ref().begin_write()?;
+    transaction.open_table(USAGE)?.insert(
+        ARCHIVE,
+        ((None, ARCHIVE), 1, size(&latest()?), (1 << 60) - 1),
+    )?;
+    transaction.commit()?;
+    let before = rows(&storage)?;
+
+    let mut writer = storage.begin_write().await?;
+    let result = writer.append_archive_entry(&latest()?).await;
+    assert!(matches!(result, Err(ArchiveError::Storage(_))));
+    drop(writer);
+    assert_eq!(rows(&storage)?, before);
+    Ok(())
+}
+
+async fn archives_with_a_shared_prefix_are_independent(storage: impl Backend) -> TestResult {
+    let own = append_all(&storage, ARCHIVE, &["own 1", "own 2"]).await?;
+    let other = append_all(&storage, NEIGHBOUR, &["other 1", "other 2"]).await?;
+    for (own, other) in own.iter().zip(&other) {
+        assert_eq!(own.position(), other.position());
+    }
+
+    let reader = storage.begin_read().await?;
+    for order in [ArchiveOrder::OldestFirst, ArchiveOrder::NewestFirst] {
+        for peer in [None, Some(PEER)] {
+            let range = ArchiveRange { peer, ..EVERYTHING };
+            let page = page(&reader, ARCHIVE, range, order).await?;
+            assert_eq!(page.len(), 2);
+            assert!(payloads(&page)?.iter().all(|text| text.starts_with("own")));
+        }
+    }
+    assert_eq!(
+        reader.archive_bounds(ARCHIVE, 0).await?,
+        Some((own[0], own[1]))
+    );
+    assert!(reader.archive_entry(NEIGHBOUR, own[0]).await?.is_none());
+    assert!(reader.archive_bounds("a@", 0).await?.is_none());
+    Ok(())
+}
+
+async fn removals_spare_an_archive_with_a_shared_prefix(storage: impl Backend) -> TestResult {
+    append_all(&storage, ARCHIVE, &["own 1", "own 2"]).await?;
+    append_all(&storage, NEIGHBOUR, &["other 1", "other 2"]).await?;
+    let trimmed = trim(&storage, ARCHIVE, u64::MAX, 1).await?;
+    assert_eq!(trimmed, 1);
+    let cleared = clear(&storage, ARCHIVE).await?;
+    assert_eq!(cleared, 1);
+    assert_eq!(
+        all_payloads(&storage, NEIGHBOUR).await?,
+        ["other 1", "other 2"]
+    );
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn an_entry_is_found_only_by_its_whole_id(storage: impl Backend) -> TestResult {
+    let id = append_all(&storage, ARCHIVE, &["payload", "later"]).await?[0];
+    let reader = storage.begin_read().await?;
+    assert_eq!(
+        reader.archive_entry(ARCHIVE, id).await?,
+        Some(StoredArchiveEntry {
+            id,
+            peer: PEER.into(),
+            meta: Box::from(&b"meta"[..]),
+            payload: Box::from(&b"payload"[..]),
+        })
+    );
+    for other in [
+        ArchiveId::new(id.position(), id.nonce() ^ 1),
+        ArchiveId::new(id.position(), id.nonce() ^ (1 << 61)),
+        ArchiveId::new(id.position() - 1, id.nonce()),
+        ArchiveId::new(id.position() + 1, id.nonce()),
+    ] {
+        assert!(reader.archive_entry(ARCHIVE, other).await?.is_none());
+    }
+    Ok(())
+}
+
+async fn an_entry_is_stored_only_while_its_account_exists(storage: impl Backend) -> TestResult {
+    let archive = "new@x";
+    let before = rows(&storage)?;
+    let refused = append(&storage, entry(archive, "early")?).await?;
+    assert_eq!(refused, ArchiveAppend::GuardMissing);
+    let oversized = NewArchiveEntry {
+        max_bytes: NonZeroU64::MIN,
+        ..entry(archive, "early")?
+    };
+    assert_eq!(
+        append(&storage, oversized).await?,
+        ArchiveAppend::GuardMissing
+    );
+    assert_eq!(rows(&storage)?, before);
+
+    let account = new_account(archive, 1)?;
+    write(&storage, async |writer| {
+        writer.create_account(account).await
+    })
+    .await?;
+    append_all(&storage, archive, &["stored"]).await?;
+    let before = rows(&storage)?;
+
+    let account = key(archive)?;
+    write(&storage, async |writer| {
+        writer.delete_account(&account).await
+    })
+    .await?;
+    let refused = append(&storage, entry(archive, "late")?).await?;
+    assert_eq!(refused, ArchiveAppend::GuardMissing);
+    assert_eq!(rows(&storage)?, before);
+    Ok(())
+}
+
+async fn an_entry_is_stored_only_while_its_room_exists(storage: impl Backend) -> TestResult {
+    let before = rows(&storage)?;
+    for room in ["hal", "hall2", "a"] {
+        let refused = append(&storage, room_entry(room)?).await?;
+        assert_eq!(refused, ArchiveAppend::GuardMissing, "{room}");
+    }
+    let elsewhere = NewArchiveEntry {
+        guard: ArchiveGuard::MucRoom {
+            service: "rooms".into(),
+            room: ROOM.into(),
+        },
+        ..room_entry(ROOM)?
+    };
+    let refused = append(&storage, elsewhere).await?;
+    assert_eq!(refused, ArchiveAppend::GuardMissing);
+    assert_eq!(rows(&storage)?, before);
+
+    stored_id(append(&storage, room_entry(ROOM)?).await?)?;
+    assert_eq!(all_payloads(&storage, ROOM_ARCHIVE).await?, ["groupchat"]);
+
+    write(&storage, async |writer| {
+        writer.delete_muc_room(SERVICE, ROOM).await
+    })
+    .await?;
+    let refused = append(&storage, room_entry(ROOM)?).await?;
+    assert_eq!(refused, ArchiveAppend::GuardMissing);
+    Ok(())
+}
+
+async fn a_full_archive_drops_its_oldest_entries(storage: impl Backend) -> TestResult {
+    let one = size(&entry(ARCHIVE, "1")?);
+    let limited = |payload: &str| {
+        TestResult::Ok(NewArchiveEntry {
+            max_bytes: bytes(3 * one),
+            ..entry(ARCHIVE, payload)?
+        })
+    };
+    for (payload, expected) in [("1", 0), ("2", 0), ("3", 0), ("4", 1)] {
+        match append(&storage, limited(payload)?).await? {
+            ArchiveAppend::Stored { evicted, .. } => assert_eq!(evicted, expected, "{payload}"),
+            outcome => return Err(format!("{payload}: {outcome:?}").into()),
+        }
+        assert_usage_matches_rows(&storage).await?;
+    }
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["2", "3", "4"]);
+
+    let outcome = append(&storage, limited("55")?).await?;
+    assert!(matches!(outcome, ArchiveAppend::Stored { evicted: 2, .. }));
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["4", "55"]);
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn an_entry_over_the_limit_is_refused_and_changes_nothing(
+    storage: impl Backend,
+) -> TestResult {
+    append_all(&storage, ARCHIVE, &["1", "2"]).await?;
+    let before = rows(&storage)?;
+    let large = || entry(ARCHIVE, "a payload of some length");
+    let over = NewArchiveEntry {
+        max_bytes: bytes(size(&large()?) - 1),
+        ..large()?
+    };
+    assert_eq!(append(&storage, over).await?, ArchiveAppend::TooLarge);
+    for bytes in [MAX_ARCHIVE_META_BYTES + 1, usize::from(u16::MAX) + 1] {
+        let over = NewArchiveEntry {
+            meta: vec![b'm'; bytes].into(),
+            ..entry(ARCHIVE, "3")?
+        };
+        assert_eq!(append(&storage, over).await?, ArchiveAppend::TooLarge);
+    }
+    assert_eq!(rows(&storage)?, before);
+
+    let longest_meta = NewArchiveEntry {
+        meta: vec![b'm'; MAX_ARCHIVE_META_BYTES].into(),
+        ..entry(ARCHIVE, "3")?
+    };
+    stored_id(append(&storage, longest_meta).await?)?;
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["1", "2", "3"]);
+    let exact = NewArchiveEntry {
+        max_bytes: bytes(size(&large()?)),
+        ..large()?
+    };
+    let outcome = append(&storage, exact).await?;
+    assert!(matches!(outcome, ArchiveAppend::Stored { evicted: 3, .. }));
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn a_lowered_limit_drops_entries_until_the_new_one_fits(storage: impl Backend) -> TestResult {
+    append_all(&storage, ARCHIVE, &["1", "2", "3", "4", "5"]).await?;
+    let new = NewArchiveEntry {
+        max_bytes: bytes(2 * size(&entry(ARCHIVE, "6")?) + 1),
+        ..entry(ARCHIVE, "6")?
+    };
+    let outcome = append(&storage, new).await?;
+    assert!(matches!(outcome, ArchiveAppend::Stored { evicted: 4, .. }));
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["5", "6"]);
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn pages_follow_the_order_and_the_bounds_of_the_range(storage: impl Backend) -> TestResult {
+    let ids = append_all(&storage, ARCHIVE, &["1", "2", "3", "4"]).await?;
+    let [first, second, third, _] = ids[..] else {
+        return Err("wrong number of ids".into());
+    };
+    let reader = storage.begin_read().await?;
+    for (from, through, expected) in [
+        (0, u64::MAX, &["1", "2", "3", "4"][..]),
+        (second.position(), third.position(), &["2", "3"]),
+        (second.position(), second.position(), &["2"]),
+        (third.position() + 1, u64::MAX, &["4"]),
+        (0, first.position() - 1, &[]),
+        (third.position(), second.position(), &[]),
+    ] {
+        let range = ArchiveRange {
+            from,
+            through,
+            peer: None,
+        };
+        let oldest_first = page(&reader, ARCHIVE, range, ArchiveOrder::OldestFirst).await?;
+        assert_eq!(payloads(&oldest_first)?, expected);
+        assert!(oldest_first.is_complete());
+        let newest_first = page(&reader, ARCHIVE, range, ArchiveOrder::NewestFirst).await?;
+        let mut reversed = payloads(&newest_first)?;
+        reversed.reverse();
+        assert_eq!(reversed, expected);
+        assert!(newest_first.is_complete());
+    }
+
+    let all = page(&reader, ARCHIVE, EVERYTHING, ArchiveOrder::OldestFirst).await?;
+    for ((header, record), id) in all.iter().zip(&ids) {
+        assert_eq!(header.id, *id);
+        assert_eq!(&record[..header.meta_len.into()], b"meta");
+    }
+    let refilled = reader
+        .archive_page(
+            "missing@x",
+            EVERYTHING,
+            ArchiveOrder::OldestFirst,
+            NonZeroUsize::MAX,
+            NonZeroUsize::MAX,
+            all,
+        )
+        .await?;
+    assert!(refilled.is_empty());
+    assert!(refilled.is_complete());
+    Ok(())
+}
+
+async fn pages_stop_at_the_entry_limit_and_at_the_payload_bytes(
+    storage: impl Backend,
+) -> TestResult {
+    append_all(&storage, ARCHIVE, &["12", "3456789", "01", "23"]).await?;
+    let reader = storage.begin_read().await?;
+    let (oldest, newest) = (ArchiveOrder::OldestFirst, ArchiveOrder::NewestFirst);
+    for peer in [None, Some(PEER)] {
+        for (order, limits, expected, complete) in [
+            (oldest, (1, usize::MAX), &["12"][..], false),
+            (oldest, (3, usize::MAX), &["12", "3456789", "01"][..], false),
+            (
+                oldest,
+                (4, usize::MAX),
+                &["12", "3456789", "01", "23"],
+                true,
+            ),
+            (newest, (2, usize::MAX), &["23", "01"], false),
+            (oldest, (usize::MAX, 8), &["12"], false),
+            (oldest, (usize::MAX, 9), &["12", "3456789"], false),
+            (oldest, (usize::MAX, 10), &["12", "3456789"], false),
+            (
+                oldest,
+                (usize::MAX, 13),
+                &["12", "3456789", "01", "23"],
+                true,
+            ),
+            (newest, (usize::MAX, 4), &["23", "01"], false),
+            (newest, (usize::MAX, 1), &["23"], false),
+        ] {
+            let range = ArchiveRange { peer, ..EVERYTHING };
+            let page = limited_page(&reader, ARCHIVE, range, order, limits).await?;
+            assert_eq!(payloads(&page)?, expected, "{order:?} {limits:?}");
+            assert_eq!(page.is_complete(), complete, "{order:?} {limits:?}");
+        }
+    }
+
+    let large = page(&reader, ARCHIVE, EVERYTHING, oldest).await?;
+    let (second, _) = large.iter().nth(1).ok_or("missing entry")?;
+    let range = ArchiveRange {
+        from: second.id.position(),
+        ..EVERYTHING
+    };
+    let alone = limited_page(&reader, ARCHIVE, range, oldest, (usize::MAX, 6)).await?;
+    assert_eq!(payloads(&alone)?, ["3456789"]);
+    assert!(!alone.is_complete());
+    Ok(())
+}
+
+async fn pages_of_a_peer_hold_only_its_entries(storage: impl Backend) -> TestResult {
+    let mut ids = Vec::new();
+    for (peer, payload) in [
+        ("bob@y", "1"),
+        ("bob@y.example", "2"),
+        ("bob@y", "3"),
+        ("bo", "4"),
+        ("bob@y", "5"),
+    ] {
+        let new = NewArchiveEntry {
+            peer: peer.into(),
+            ..entry(ARCHIVE, payload)?
+        };
+        ids.push(stored_id(append(&storage, new).await?)?);
+    }
+    append_all(&storage, NEIGHBOUR, &["elsewhere"]).await?;
+
+    let reader = storage.begin_read().await?;
+    let (oldest, newest) = (ArchiveOrder::OldestFirst, ArchiveOrder::NewestFirst);
+    for (peer, from, through, order, expected) in [
+        ("bob@y", 0, u64::MAX, oldest, &["1", "3", "5"][..]),
+        ("bob@y", 0, u64::MAX, newest, &["5", "3", "1"]),
+        ("bob@y.example", 0, u64::MAX, oldest, &["2"]),
+        ("bob@", 0, u64::MAX, oldest, &[]),
+        (
+            "bob@y",
+            ids[1].position(),
+            ids[4].position(),
+            oldest,
+            &["3", "5"],
+        ),
+        (
+            "bob@y",
+            ids[0].position(),
+            ids[2].position(),
+            newest,
+            &["3", "1"],
+        ),
+    ] {
+        let range = ArchiveRange {
+            from,
+            through,
+            peer: Some(peer),
+        };
+        let page = page(&reader, ARCHIVE, range, order).await?;
+        assert_eq!(payloads(&page)?, expected, "{peer}");
+        assert!(page.is_complete());
+    }
+    Ok(())
+}
+
+async fn bounds_are_the_first_and_the_last_entry_from_a_position(
+    storage: impl Backend,
+) -> TestResult {
+    let reader = storage.begin_read().await?;
+    assert_eq!(reader.archive_bounds(ARCHIVE, 0).await?, None);
+    let ids = append_all(&storage, ARCHIVE, &["1", "2", "3"]).await?;
+    let reader = storage.begin_read().await?;
+    for (from, expected) in [
+        (0, Some((ids[0], ids[2]))),
+        (ids[0].position(), Some((ids[0], ids[2]))),
+        (ids[0].position() + 1, Some((ids[1], ids[2]))),
+        (ids[2].position(), Some((ids[2], ids[2]))),
+        (ids[2].position() + 1, None),
+    ] {
+        assert_eq!(reader.archive_bounds(ARCHIVE, from).await?, expected);
+    }
+    Ok(())
+}
+
+async fn trimming_removes_only_the_oldest_entries_below_the_position(
+    storage: impl Backend,
+) -> TestResult {
+    let ids = append_all(&storage, ARCHIVE, &["1", "2", "3", "4", "5"]).await?;
+    for (before, max_entries, removed, left) in [
+        (ids[0].position(), 10, 0, &["1", "2", "3", "4", "5"][..]),
+        (ids[3].position(), 2, 2, &["3", "4", "5"]),
+        (ids[3].position(), 2, 1, &["4", "5"]),
+        (ids[3].position(), 2, 0, &["4", "5"]),
+        (u64::MAX, usize::MAX, 2, &[]),
+    ] {
+        let trimmed = trim(&storage, ARCHIVE, before, max_entries).await?;
+        assert_eq!(trimmed, removed);
+        assert_eq!(all_payloads(&storage, ARCHIVE).await?, left);
+        assert_usage_matches_rows(&storage).await?;
+    }
+    let before = rows(&storage)?;
+    let trimmed = trim(&storage, "missing@x", u64::MAX, usize::MAX).await?;
+    assert_eq!(trimmed, 0);
+    assert_eq!(rows(&storage)?, before);
+    Ok(())
+}
+
+async fn positions_continue_after_every_entry_is_trimmed(storage: impl Backend) -> TestResult {
+    let last = append_all(&storage, ARCHIVE, &["1", "2"]).await?[1];
+    trim(&storage, ARCHIVE, u64::MAX, usize::MAX).await?;
+    let usage = storage.begin_read().await?.archive_usage(ARCHIVE).await?;
+    assert_eq!(
+        usage,
+        Some(ArchiveUsage {
+            guard: ArchiveGuard::Account(key(ARCHIVE)?),
+            entries: 0,
+            bytes: 0,
+            last_position: last.position(),
+        })
+    );
+    let next = append_all(&storage, ARCHIVE, &["3"]).await?[0];
+    assert_eq!(next.position(), last.position() + 1);
+    Ok(())
+}
+
+async fn clearing_an_archive_leaves_none_of_its_rows(storage: impl Backend) -> TestResult {
+    append_all(&storage, NEIGHBOUR, &["kept"]).await?;
+    let kept = rows(&storage)?;
+    let mut last = 0;
+    for peer in ["bob@y", "carol@y", "\u{10ffff}"] {
+        let new = NewArchiveEntry {
+            peer: peer.into(),
+            ..entry(ARCHIVE, "cleared")?
+        };
+        last = stored_id(append(&storage, new).await?)?.position();
+    }
+
+    let cleared = clear(&storage, ARCHIVE).await?;
+    assert_eq!(cleared, 3);
+    let reader = storage.begin_read().await?;
+    assert!(reader.archive_usage(ARCHIVE).await?.is_none());
+    let mut expected = kept;
+    expected.push(format!("{DELETED_FLOOR} () {last}"));
+    assert_eq!(rows(&storage)?, expected);
+
+    let cleared = clear(&storage, ARCHIVE).await?;
+    assert_eq!(cleared, 0);
+    assert_eq!(rows(&storage)?, expected);
+    Ok(())
+}
+
+async fn positions_continue_above_a_cleared_archive(storage: impl Backend) -> TestResult {
+    let last = append_all(&storage, ARCHIVE, &["1", "2", "3"]).await?[2];
+    let early = |archive: &str| {
+        TestResult::Ok(NewArchiveEntry {
+            received_at: 1_000_000,
+            ..entry(archive, "early")?
+        })
+    };
+    let other = stored_id(append(&storage, early(NEIGHBOUR)?).await?)?;
+    assert!(other.position() < last.position());
+    for archive in [ARCHIVE, NEIGHBOUR] {
+        trim(&storage, archive, u64::MAX, usize::MAX).await?;
+        clear(&storage, archive).await?;
+    }
+    for archive in [ARCHIVE, NEIGHBOUR] {
+        let next = stored_id(append(&storage, early(archive)?).await?)?;
+        assert_eq!(next.position(), last.position() + 1, "{archive}");
+    }
+    let next = stored_id(append(&storage, early(ARCHIVE)?).await?)?;
+    assert_eq!(next.position(), last.position() + 2);
+    Ok(())
+}
+
+async fn a_new_account_inherits_no_archive_that_was_left_for_its_address(
+    storage: impl Backend,
+) -> TestResult {
+    append_all(&storage, NEIGHBOUR, &["kept"]).await?;
+    let kept = rows(&storage)?;
+    let last = append_all(&storage, ARCHIVE, &["old 1", "old 2"]).await?[1];
+    let owner = key(ARCHIVE)?;
+    write(&storage, async |writer| writer.delete_account(&owner).await).await?;
+    let left = rows(&storage)?;
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["old 1", "old 2"]);
+
+    let mut dropped = storage.begin_write().await?;
+    dropped.create_account(new_account(ARCHIVE, 2)?).await?;
+    drop(dropped);
+    assert_eq!(rows(&storage)?, left);
+
+    let account = new_account(ARCHIVE, 2)?;
+    write(&storage, async |writer| {
+        writer.create_account(account).await
+    })
+    .await?;
+    let mut expected = kept;
+    expected.push(format!("{DELETED_FLOOR} () {}", last.position()));
+    assert_eq!(rows(&storage)?, expected);
+
+    let early = NewArchiveEntry {
+        received_at: 0,
+        ..entry(ARCHIVE, "new")?
+    };
+    let next = stored_id(append(&storage, early).await?)?;
+    assert_eq!(next.position(), last.position() + 1);
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["new"]);
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn a_refused_creation_of_an_account_clears_no_archive(storage: impl Backend) -> TestResult {
+    append_all(&storage, ARCHIVE, &["1", "2"]).await?;
+    let before = rows(&storage)?;
+    let mut writer = storage.begin_write().await?;
+    let result = writer.create_account(new_account(ARCHIVE, 2)?).await;
+    assert!(matches!(result, Err(AccountError::AlreadyExists)));
+    writer.commit().await?;
+    assert_eq!(rows(&storage)?, before);
+    Ok(())
+}
+
+async fn archives_are_paged_in_name_order(storage: impl Backend) -> TestResult {
+    append(&storage, room_entry(ROOM)?).await?;
+    append_all(&storage, NEIGHBOUR, &["1"]).await?;
+    append_all(&storage, ARCHIVE, &["1", "2"]).await?;
+    trim(&storage, NEIGHBOUR, u64::MAX, usize::MAX).await?;
+
+    let reader = storage.begin_read().await?;
+    let mut after = None;
+    for expected in [ARCHIVE, NEIGHBOUR, ROOM_ARCHIVE] {
+        let found = reader
+            .archives_after(after.as_deref(), NonZeroUsize::MIN)
+            .await?;
+        let [(name, usage)] = &found[..] else {
+            return Err(format!("{} archives in a page of one", found.len()).into());
+        };
+        assert_eq!(&**name, expected);
+        assert_eq!(reader.archive_usage(name).await?.as_ref(), Some(usage));
+        after = Some(name.clone());
+    }
+    let found = reader
+        .archives_after(after.as_deref(), NonZeroUsize::MIN)
+        .await?;
+    assert!(found.is_empty());
+    for (after, limit, expected) in [
+        (None, 2, &[ARCHIVE, NEIGHBOUR][..]),
+        (Some("a@x."), 5, &[NEIGHBOUR, ROOM_ARCHIVE]),
+        (Some("z"), 5, &[]),
+    ] {
+        let found = reader.archives_after(after, count(limit)).await?;
+        assert!(
+            found
+                .iter()
+                .map(|(name, _)| &**name)
+                .eq(expected.iter().copied()),
+            "{after:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn the_guard_of_an_archive_follows_its_record(storage: impl Backend) -> TestResult {
+    let exists = async || {
+        let reader = storage.begin_read().await?;
+        let account = reader.archive_guard_exists(ARCHIVE).await?;
+        let room = reader.archive_guard_exists(ROOM_ARCHIVE).await?;
+        TestResult::Ok((account, room))
+    };
+    assert_eq!(exists().await?, (false, false));
+    append_all(&storage, ARCHIVE, &["1"]).await?;
+    append(&storage, room_entry(ROOM)?).await?;
+    assert_eq!(exists().await?, (true, true));
+
+    let account = key(ARCHIVE)?;
+    write(&storage, async |writer| {
+        writer.delete_account(&account).await
+    })
+    .await?;
+    assert_eq!(exists().await?, (false, true));
+    write(&storage, async |writer| {
+        writer.delete_muc_room(SERVICE, ROOM).await
+    })
+    .await?;
+    assert_eq!(exists().await?, (false, false));
+    let account = new_account(ARCHIVE, 2)?;
+    write(&storage, async |writer| {
+        writer.create_account(account).await
+    })
+    .await?;
+    assert_eq!(exists().await?, (false, false));
+    append_all(&storage, ARCHIVE, &["2"]).await?;
+    assert_eq!(exists().await?, (true, false));
+    Ok(())
+}
+
+async fn the_usage_keeps_the_guard_of_the_newest_entry(storage: impl Backend) -> TestResult {
+    append(&storage, room_entry(ROOM)?).await?;
+    let usage = async || {
+        let reader = storage.begin_read().await?;
+        let usage = reader.archive_usage(ROOM_ARCHIVE).await?;
+        TestResult::Ok(usage.ok_or("missing usage")?)
+    };
+    let room = ArchiveGuard::MucRoom {
+        service: SERVICE.into(),
+        room: ROOM.into(),
+    };
+    assert_eq!(usage().await?.guard, room);
+    trim(&storage, ROOM_ARCHIVE, u64::MAX, usize::MAX).await?;
+    assert_eq!(usage().await?.guard, room);
+
+    let account = ArchiveGuard::Account(key(ARCHIVE)?);
+    let new = NewArchiveEntry {
+        guard: account.clone(),
+        ..room_entry(ROOM)?
+    };
+    append(&storage, new).await?;
+    assert_eq!(usage().await?.guard, account);
+    Ok(())
+}
+
+async fn a_write_transaction_reads_its_own_entries(storage: impl Backend) -> TestResult {
+    let mut writer = storage.begin_write().await?;
+    let id = stored_id(writer.append_archive_entry(&entry(ARCHIVE, "1")?).await?)?;
+    assert!(writer.archive_entry(ARCHIVE, id).await?.is_some());
+    let page = page(&writer, ARCHIVE, EVERYTHING, ArchiveOrder::NewestFirst).await?;
+    assert_eq!(payloads(&page)?, ["1"]);
+    assert_eq!(writer.archive_bounds(ARCHIVE, 0).await?, Some((id, id)));
+    assert!(writer.archive_usage(ARCHIVE).await?.is_some());
+    assert!(writer.archive_guard_exists(ARCHIVE).await?);
+    let archives = writer.archives_after(None, NonZeroUsize::MAX).await?;
+    assert_eq!(archives.len(), 1);
+    drop(writer);
+    assert!(rows(&storage)?.is_empty());
+    Ok(())
+}
+
+async fn append_archive_stores_all_its_entries_in_one_commit(storage: impl Backend) -> TestResult {
+    let commits = storage.commits()?;
+    let outcomes = storage
+        .append_archive(vec![entry(ARCHIVE, "sent")?, entry(NEIGHBOUR, "received")?])
+        .await?;
+    assert_eq!(storage.commits()?, commits + 1);
+    let reader = storage.begin_read().await?;
+    assert_eq!(outcomes.len(), 2);
+    for (outcome, archive, payload) in [
+        (outcomes[0], ARCHIVE, "sent"),
+        (outcomes[1], NEIGHBOUR, "received"),
+    ] {
+        let stored = reader.archive_entry(archive, stored_id(outcome)?).await?;
+        let stored = stored.ok_or("missing entry")?;
+        assert_eq!(&*stored.payload, payload.as_bytes());
+    }
+    Ok(())
+}
+
+async fn append_archive_stores_the_other_entries_when_one_is_refused(
+    storage: impl Backend,
+) -> TestResult {
+    let too_large = NewArchiveEntry {
+        max_bytes: NonZeroU64::MIN,
+        ..entry(ARCHIVE, "sent")?
+    };
+    let outcomes = storage
+        .append_archive(vec![
+            too_large,
+            entry(NEIGHBOUR, "received")?,
+            entry("missing@x", "lost")?,
+        ])
+        .await?;
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[0], ArchiveAppend::TooLarge);
+    stored_id(outcomes[1])?;
+    assert_eq!(outcomes[2], ArchiveAppend::GuardMissing);
+    assert!(all_payloads(&storage, ARCHIVE).await?.is_empty());
+    assert_eq!(all_payloads(&storage, NEIGHBOUR).await?, ["received"]);
+    Ok(())
+}
+
+async fn append_archive_stores_nothing_when_one_entry_fails(storage: impl Backend) -> TestResult {
+    let commits = storage.commits()?;
+    let unnamed = NewArchiveEntry {
+        archive: "".into(),
+        ..entry(ARCHIVE, "unnamed")?
+    };
+    let result = storage
+        .append_archive(vec![entry(NEIGHBOUR, "received")?, unnamed])
+        .await;
+    assert!(matches!(result, Err(ArchiveError::InvalidName)));
+    assert!(rows(&storage)?.is_empty());
+    assert_eq!(storage.commits()?, commits);
+    Ok(())
+}
+
+async fn append_archive_does_not_commit_when_no_entry_is_stored(
+    storage: impl Backend,
+) -> TestResult {
+    let commits = storage.commits()?;
+    let too_large = NewArchiveEntry {
+        max_bytes: NonZeroU64::MIN,
+        ..entry(ARCHIVE, "sent")?
+    };
+    let outcomes = storage
+        .append_archive(vec![too_large, entry("missing@x", "lost")?])
+        .await?;
+    assert_eq!(
+        outcomes,
+        [ArchiveAppend::TooLarge, ArchiveAppend::GuardMissing]
+    );
+    assert_eq!(storage.commits()?, commits);
+    Ok(())
+}
+
+fn is_refused<T>(result: Result<T, ArchiveError>) -> bool {
+    matches!(result, Err(ArchiveError::InvalidName))
+}
+
+async fn invalid_names_are_refused_by_every_operation(storage: impl Backend) -> TestResult {
+    const ORDER: ArchiveOrder = ArchiveOrder::OldestFirst;
+    const MAX: NonZeroUsize = NonZeroUsize::MAX;
+
+    let mut writer = storage.begin_write().await?;
+    for length in [0, MAX_ARCHIVE_NAME_BYTES + 1] {
+        let name = "n".repeat(length);
+        let new = NewArchiveEntry {
+            archive: name.as_str().into(),
+            ..entry(ARCHIVE, "1")?
+        };
+        let page = ArchivePage::new();
+        let id = ArchiveId::new(1, 1);
+        let refused = [
+            is_refused(writer.append_archive_entry(&new).await),
+            is_refused(writer.trim_archive(&name, u64::MAX, MAX).await),
+            is_refused(writer.clear_archive(&name).await),
+            is_refused(writer.archive_entry(&name, id).await),
+            is_refused(
+                writer
+                    .archive_page(&name, EVERYTHING, ORDER, MAX, MAX, page)
+                    .await,
+            ),
+            is_refused(writer.archive_bounds(&name, 0).await),
+            is_refused(writer.archive_usage(&name).await),
+            is_refused(writer.archive_guard_exists(&name).await),
+        ];
+        assert_eq!(refused, [true; 8], "{length}");
+    }
+    Ok(())
+}
+
+async fn invalid_peers_are_refused(storage: impl Backend) -> TestResult {
+    let mut writer = storage.begin_write().await?;
+    for length in [0, MAX_ARCHIVE_PEER_BYTES + 1] {
+        let peer = "p".repeat(length);
+        let new = NewArchiveEntry {
+            peer: peer.as_str().into(),
+            ..entry(ARCHIVE, "1")?
+        };
+        assert!(is_refused(writer.append_archive_entry(&new).await));
+        let range = ArchiveRange {
+            peer: Some(&peer),
+            ..EVERYTHING
+        };
+        let result = writer.archive_page(
+            ARCHIVE,
+            range,
+            ArchiveOrder::OldestFirst,
+            NonZeroUsize::MAX,
+            NonZeroUsize::MAX,
+            ArchivePage::new(),
+        );
+        assert!(is_refused(result.await));
+    }
+    Ok(())
+}
+
+async fn the_longest_names_are_stored(storage: impl Backend) -> TestResult {
+    let name = "n".repeat(MAX_ARCHIVE_NAME_BYTES);
+    let longest = NewArchiveEntry {
+        archive: name.as_str().into(),
+        peer: "p".repeat(MAX_ARCHIVE_PEER_BYTES).into(),
+        ..entry(ARCHIVE, "1")?
+    };
+    stored_id(append(&storage, longest).await?)?;
+    assert_eq!(all_payloads(&storage, &name).await?, ["1"]);
+    assert_usage_matches_rows(&storage).await
+}
+
+#[test]
+fn ids_are_standard_uuids_of_version_7_with_the_time_of_the_entry() -> TestResult {
+    for (position, nonce) in [
+        (0, 0),
+        (RECEIVED_POSITION, 0x0123_4567_89ab_cdef),
+        (u64::MAX, u64::MAX),
+    ] {
+        let id = ArchiveId::new(position, nonce);
+        let text = id.to_string();
+        assert_eq!(text.parse::<ArchiveId>(), Ok(id));
+        let uuid = Uuid::try_parse(&text)?;
+        assert_eq!(uuid.to_string(), text);
+        assert_eq!(uuid.get_version_num(), 7);
+        assert_eq!(uuid.get_variant(), Variant::RFC4122);
+        let (seconds, nanos) = uuid.get_timestamp().ok_or("no timestamp")?.to_unix();
+        let unix_ms = seconds * 1_000 + u64::from(nanos / 1_000_000);
+        assert_eq!(unix_ms, id.unix_ms());
+    }
+    assert_eq!(ArchiveId::new(RECEIVED_POSITION, 0).unix_ms(), RECEIVED_MS);
+    Ok(())
+}
+
+#[test]
+fn the_example_of_rfc_9562_round_trips() {
+    let text = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f";
+    let position = (0x017f_22e2_79b0 << 12) | 0xcc3;
+    let id = ArchiveId::new(position, 0x18c4_dc0c_0c07_398f);
+    assert_eq!(id.to_string(), text);
+    assert_eq!(text.parse(), Ok(id));
+}
+
+#[test]
+fn text_in_another_form_is_not_an_id() {
+    for text in [
+        "",
+        "017F22E2-79B0-7CC3-98C4-DC0C0C07398F",
+        "017f22e279b07cc398c4dc0c0c07398f",
+        "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}",
+        "017f22e2-79b7-7cc8-98c4-dc0c0c07398",
+        "017f22e2-79b0-77c3-98c4-dc0c0c07398f0",
+        "017f22e2-79b0-7cc3-98c4-dc0c0c07398g",
+        "017f22e2-79b0-7cc3-98c4-dc0c0c07398\u{e9}",
+        "017f22e2079b0-7cc3-98c4-dc0c0c07398f",
+        "017f22e27-9b0-7cc3-98c4-dc0c0c07398f",
+        "-17f22e2-79b0-7cc3-98c4-dc0c0c07398f",
+        "017f22e2-79b0-4cc3-98c4-dc0c0c07398f",
+        "017f22e2-79b0-8cc3-98c4-dc0c0c07398f",
+        "017f22e2-79b0-7cc3-18c4-dc0c0c07398f",
+        "017f22e2-79b0-7cc3-58c4-dc0c0c07398f",
+        "017f22e2-79b0-7cc3-c8c4-dc0c0c07398f",
+    ] {
+        assert_eq!(text.parse::<ArchiveId>(), Err(ArchiveIdError), "{text}");
+    }
+}
+
+#[test]
+fn ids_order_by_position_and_hold_every_position_of_a_millisecond() {
+    assert!(ArchiveId::new(1, u64::MAX) < ArchiveId::new(2, 0));
+    let (first, last) = (
+        ArchiveId::first_position(RECEIVED_MS),
+        ArchiveId::last_position(RECEIVED_MS),
+    );
+    assert!((first..=last).contains(&RECEIVED_POSITION));
+    assert_eq!(ArchiveId::new(first, 0).unix_ms(), RECEIVED_MS);
+    assert_eq!(ArchiveId::new(last, 0).unix_ms(), RECEIVED_MS);
+    assert_eq!(ArchiveId::new(first - 1, 0).unix_ms(), RECEIVED_MS - 1);
+    assert_eq!(ArchiveId::new(last + 1, 0).unix_ms(), RECEIVED_MS + 1);
+}
+
+#[test]
+fn a_time_that_no_id_can_hold_counts_as_the_last_one() {
+    let last_ms = (1 << 48) - 1;
+    for unix_ms in [last_ms, last_ms + 1, u64::MAX] {
+        assert_eq!(ArchiveId::first_position(unix_ms), last_ms << 12);
+        assert_eq!(ArchiveId::last_position(unix_ms), (1 << 60) - 1);
+    }
+}
+
+#[test]
+fn stored_entry_debug_omits_the_peer_and_the_content() {
+    let entry = StoredArchiveEntry {
+        id: ArchiveId::new(1, 2),
+        peer: "private peer".into(),
+        meta: Box::from(&b"private metadata"[..]),
+        payload: Box::from(&b"private message"[..]),
+    };
+    assert_eq!(
+        format!("{entry:?}"),
+        "StoredArchiveEntry { id: ArchiveId { position: 1, nonce: 2 }, .. }"
+    );
+}
+
+#[test]
+fn a_database_without_archives_gains_empty_tables_that_survive_reopening() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("storage.redb");
+    let storage = RedbStorage::open(&path)?;
+    block_on(seed(&storage))?;
+    let transaction = storage.as_ref().begin_write()?;
+    assert!(transaction.delete_table(ENTRIES)?);
+    assert!(transaction.delete_table(PEERS)?);
+    assert!(transaction.delete_table(USAGE)?);
+    assert!(transaction.delete_table(DELETED_FLOOR)?);
+    let tables = transaction.list_tables()?.count();
+    transaction.commit()?;
+    drop(storage);
+
+    let storage = RedbStorage::open(&path)?;
+    let reader = storage.as_ref().begin_read()?;
+    let mut names: Vec<_> = reader
+        .list_tables()?
+        .map(|table| table.name().to_owned())
+        .collect();
+    assert_eq!(names.len(), tables + 4);
+    names.retain(|name| name.starts_with("lonewolf_archive_"));
+    assert_eq!(
+        names,
+        [
+            "lonewolf_archive_deleted_floor",
+            "lonewolf_archive_entries",
+            "lonewolf_archive_peers",
+            "lonewolf_archive_usage",
+        ]
+    );
+    assert!(rows(&storage)?.is_empty());
+    let first = block_on(append_all(&storage, ARCHIVE, &["1"]))?[0];
+    drop(reader);
+    drop(storage);
+
+    let storage = RedbStorage::open(&path)?;
+    let second = block_on(append_all(&storage, ARCHIVE, &["2"]))?[0];
+    assert_eq!(second.position(), first.position() + 1);
+    assert_eq!(block_on(all_payloads(&storage, ARCHIVE))?, ["1", "2"]);
+    Ok(())
+}

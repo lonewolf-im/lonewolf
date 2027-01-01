@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::future::Future;
 use std::io;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -27,6 +27,7 @@ use lonewolf_extension::{
     Deliver, Effects, Extension, ExtensionFuture, Extensions, RegistrationError, Slots,
 };
 use lonewolf_storage::account::{AccountKey, AccountReads, AccountWrites, NewAccount};
+use lonewolf_storage::archive::{ArchiveAppend, ArchiveGuard, ArchiveReads, NewArchiveEntry};
 use lonewolf_storage::blocking::{BlockChange, BlockingReads, BlockingWrites};
 use lonewolf_storage::offline::{OfflineReads, OfflineWrites};
 use lonewolf_storage::private::{
@@ -81,6 +82,10 @@ const PUBSUB_SUBSCRIBERS: TableDefinition<(&str, &str, &str), ()> =
     TableDefinition::new("lonewolf_pubsub_subscribers");
 const PUBSUB_SERVICES: TableDefinition<&str, (u32, u64)> =
     TableDefinition::new("lonewolf_pubsub_services");
+const ARCHIVE_ENTRIES: TableDefinition<(&str, u64), &[u8]> =
+    TableDefinition::new("lonewolf_archive_entries");
+const ARCHIVE_PEERS: TableDefinition<(&str, &str, u64), ()> =
+    TableDefinition::new("lonewolf_archive_peers");
 const PREFS: &str = "<prefs xmlns='urn:test:prefs' xml:lang='' xml:space='default'>alice</prefs>";
 
 fn run_test(test: impl Future<Output = TestResult>) -> TestResult {
@@ -704,6 +709,69 @@ fn disabled_extension_cleanup_removes_the_nodes_and_the_subscriptions_of_the_del
 fn precommit_pubsub_cleanup_failure_rolls_back_every_other_cleanup() -> TestResult {
     failed_cleanup_rolls_back(PUBSUB_SERVICES)?;
     failed_cleanup_rolls_back(PUBSUB_SUBSCRIBERS)
+}
+
+async fn seed_archive(storage: &RedbStorage, owner: &AccountKey) -> TestResult {
+    let entry = |peer: &str| NewArchiveEntry {
+        archive: owner.as_str().into(),
+        guard: ArchiveGuard::Account(owner.clone()),
+        received_at: 1_700_000_000_000_000,
+        peer: peer.into(),
+        meta: Box::default(),
+        payload: PREFS.as_bytes().into(),
+        max_bytes: NonZeroU64::MAX,
+    };
+    let entries = ["bob@localhost", "carol@localhost"].map(entry);
+    for outcome in storage.append_archive(entries.into()).await? {
+        assert!(matches!(outcome, ArchiveAppend::Stored { .. }));
+    }
+    Ok(())
+}
+
+fn archive_row_counts(storage: &RedbStorage) -> TestResult<[u64; 2]> {
+    let raw = storage.as_ref().begin_read()?;
+    Ok([
+        raw.open_table(ARCHIVE_ENTRIES)?.len()?,
+        raw.open_table(ARCHIVE_PEERS)?.len()?,
+    ])
+}
+
+#[test]
+fn disabled_extension_cleanup_removes_only_the_archive_of_the_deleted_owner() -> TestResult {
+    run_test(async {
+        let storage = storage(InMemoryBackend::new())?;
+        let router = router()?;
+        let handle = router.handle();
+        let alice = key("Alice@LOCALHOST")?;
+        let neighbour = key("alice@localhost.example")?;
+        assert!(handle.account_handlers(alice.domain()).is_empty());
+        for owner in [&alice, &neighbour] {
+            seed(&storage, owner, CARD).await?;
+            seed_archive(&storage, owner).await?;
+        }
+        assert_eq!(archive_row_counts(&storage)?, [4, 4]);
+        let before = storage.begin_read().await?;
+        let kept = before.archive_usage(neighbour.as_str()).await?;
+
+        assert!(delete(&alice, &storage, &handle, &GlobalChunkAllocator).await?);
+
+        assert!(before.archive_usage(alice.as_str()).await?.is_some());
+        let after = storage.begin_read().await?;
+        assert!(after.archive_usage(alice.as_str()).await?.is_none());
+        assert!(after.archive_bounds(alice.as_str(), 0).await?.is_none());
+        assert_eq!(after.archive_usage(neighbour.as_str()).await?, kept);
+        assert_eq!(archive_row_counts(&storage)?, [2, 2]);
+
+        assert!(delete(&neighbour, &storage, &handle, &GlobalChunkAllocator).await?);
+        assert_eq!(archive_row_counts(&storage)?, [0, 0]);
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn precommit_archive_cleanup_failure_rolls_back_every_other_cleanup() -> TestResult {
+    failed_cleanup_rolls_back(ARCHIVE_ENTRIES)
 }
 
 fn failed_cleanup_rolls_back(broken: impl TableHandle) -> TestResult {

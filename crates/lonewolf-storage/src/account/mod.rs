@@ -79,8 +79,8 @@ pub trait AccountReads {
 pub trait AccountWrites {
     /// Creates the account and its credentials without replacement.
     ///
-    /// Clears personal eventing for the key, because a release without it leaves that data behind when it deletes an
-    /// account.
+    /// Clears personal eventing and the archive for the key, because a release without them leaves that data behind when
+    /// it deletes an account.
     ///
     /// # Errors
     ///

@@ -13,6 +13,7 @@ use lonewolf_auth::server::ScramDecoy;
 use lonewolf_xmpp::jid::JidRef;
 
 use crate::account::AccountKey;
+use crate::archive::{ArchiveAppend, ArchiveError, NewArchiveEntry};
 use crate::blocking::{BlockChange, BlockDelta, BlockError, BlockingReads, BlockingWrites};
 use crate::metrics::StoreMetrics;
 use crate::roster::RosterJid;
@@ -143,6 +144,13 @@ impl<B: Storage> Storage for CachedStorage<B> {
 
     fn scram_decoy(&self) -> &ScramDecoy {
         self.backend.scram_decoy()
+    }
+
+    fn append_archive(
+        &self,
+        entries: Vec<NewArchiveEntry>,
+    ) -> impl Future<Output = Result<Vec<ArchiveAppend>, ArchiveError>> + Send {
+        self.backend.append_archive(entries)
     }
 }
 

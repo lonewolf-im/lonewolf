@@ -19,6 +19,7 @@ use crate::account::{
     Account, AccountError, AccountKey, AccountReads, AccountWrites, NewAccount,
     clear_personal_eventing,
 };
+use crate::archive::{ArchiveError, ArchiveWrites};
 use crate::redb::{RedbBackendRead, RedbBackendWrite, storage_error, with_stored_jid};
 use crate::{StorageError, StorageErrorKind};
 
@@ -123,7 +124,11 @@ impl AccountWrites for RedbBackendWrite {
         let key = account.key.clone();
         self.run(move |transaction| create(transaction, account))
             .await?;
-        Ok(clear_personal_eventing(self, &key).await?)
+        clear_personal_eventing(self, &key).await?;
+        self.clear_archive(key.as_str())
+            .await
+            .map_err(archive_failure)?;
+        Ok(())
     }
 
     fn delete_account(
@@ -183,6 +188,13 @@ pub(crate) fn account_exists(
         .is_some())
 }
 
+fn archive_failure(error: ArchiveError) -> StorageError {
+    match error {
+        ArchiveError::Storage(error) => error,
+        error => StorageError::with_source(StorageErrorKind::Other, error),
+    }
+}
+
 fn list_accounts<T: ReadableTable<&'static str, &'static [u8]>>(
     table: &T,
     after: Option<&AccountKey>,
@@ -204,7 +216,7 @@ fn list_accounts<T: ReadableTable<&'static str, &'static [u8]>>(
     Ok(accounts)
 }
 
-fn decode_account_key(text: &str) -> Result<AccountKey, StorageError> {
+pub(crate) fn decode_account_key(text: &str) -> Result<AccountKey, StorageError> {
     with_stored_jid(text, MAX_PART_LEN * 2 + 1, Jid::parse_stored_in, |jid| {
         AccountKey::try_from(jid)
             .map_err(|error| StorageError::with_source(StorageErrorKind::CorruptData, error))

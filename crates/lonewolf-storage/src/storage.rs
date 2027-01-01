@@ -6,6 +6,7 @@ use lonewolf_auth::server::ScramDecoy;
 
 use crate::StorageError;
 use crate::account::{AccountReads, AccountWrites};
+use crate::archive::{ArchiveAppend, ArchiveError, ArchiveReads, ArchiveWrites, NewArchiveEntry};
 use crate::blocking::{BlockingReads, BlockingWrites};
 use crate::muc::{MucRoomReads, MucRoomWrites};
 use crate::offline::{OfflineReads, OfflineWrites};
@@ -26,6 +27,30 @@ pub trait Storage: Clone + Send + Sync + 'static {
 
     /// The per-store secret that keeps authentication timing equal for absent accounts.
     fn scram_decoy(&self) -> &ScramDecoy;
+
+    /// Stores the entries in one transaction and returns after its commit, with one outcome per entry.
+    ///
+    /// On an error, no entry of the call is stored, but [`crate::StorageErrorKind::CommitUnknown`] means that all of
+    /// them may have landed. The commit can be shared with other callers.
+    fn append_archive(
+        &self,
+        entries: Vec<NewArchiveEntry>,
+    ) -> impl Future<Output = Result<Vec<ArchiveAppend>, ArchiveError>> + Send {
+        async move {
+            let mut transaction = self.begin_write().await?;
+            let mut outcomes = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                outcomes.push(transaction.append_archive_entry(entry).await?);
+            }
+            if outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, ArchiveAppend::Stored { .. }))
+            {
+                transaction.commit().await?;
+            }
+            Ok(outcomes)
+        }
+    }
 }
 
 pub trait CommitObserver: Send + 'static {
@@ -45,6 +70,7 @@ impl CommitObserver for NoObserver {
 
 pub trait ReadTransaction:
     AccountReads
+    + ArchiveReads
     + BlockingReads
     + MucRoomReads
     + OfflineReads
@@ -62,6 +88,7 @@ pub trait ReadTransaction:
 pub trait WriteTransaction:
     ReadTransaction
     + AccountWrites
+    + ArchiveWrites
     + BlockingWrites
     + MucRoomWrites
     + OfflineWrites

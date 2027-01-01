@@ -123,6 +123,7 @@ mod tests {
 
     use super::{StorageError, StorageErrorKind};
     use crate::account::AccountError;
+    use crate::archive::ArchiveError;
     use crate::blocking::BlockError;
     use crate::muc::MucRoomError;
     use crate::offline::OfflineError;
@@ -137,7 +138,7 @@ mod tests {
 
     #[test]
     fn domain_errors_keep_their_messages_and_sources() {
-        let cases: [(Box<dyn Error>, &str, bool); 30] = [
+        let cases: [(Box<dyn Error>, &str, bool); 32] = [
             (
                 Box::new(AccountError::AlreadyExists),
                 "account already exists",
@@ -192,6 +193,16 @@ mod tests {
             (
                 Box::new(OfflineError::from(storage())),
                 "offline message storage failed: storage unavailable",
+                true,
+            ),
+            (
+                Box::new(ArchiveError::InvalidName),
+                "archive name or peer is empty or too long",
+                false,
+            ),
+            (
+                Box::new(ArchiveError::from(storage())),
+                "archive storage failed: storage unavailable",
                 true,
             ),
             (

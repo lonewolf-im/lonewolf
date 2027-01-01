@@ -16,6 +16,7 @@ use lonewolf_extension::archive::{ArchiveDirection, ArchiveId, ArchiveReport};
 use lonewolf_extension::blocking::{Blocking, NAME as BLOCKING};
 use lonewolf_extension::carbons::{Carbons, NAME as CARBONS};
 use lonewolf_extension::delivery::HandlerError;
+use lonewolf_extension::mam::MamFactory;
 use lonewolf_extension::message::{MessageHandler, StoreFuture, UndeliverableMessage};
 use lonewolf_extension::observer::{MessageOutcome, MessageRole};
 use lonewolf_extension::offline::{NAME as OFFLINE, Offline};
@@ -46,7 +47,9 @@ use crate::stages::ingress::Origin;
 use crate::stages::ingress::message::{MessageDisposition, Reply, handle};
 use crate::stages::{Stage, StageFailure};
 
+mod mam;
 mod order;
+mod replies;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Allocator = GlobalChunkAllocator;
@@ -139,6 +142,7 @@ impl Fixture {
         extensions.register(archive.clone())?;
         extensions.register(watcher.clone())?;
         extensions.register(offline.clone())?;
+        extensions.register_factory(Box::new(MamFactory))?;
         extensions.register(Arc::new(Blocking))?;
         extensions.register(Arc::new(Carbons))?;
         extensions.register(Arc::new(Offline::new(BTreeMap::new())))?;

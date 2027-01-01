@@ -9,10 +9,10 @@ use super::rooms::{
     ALICE, BODY, CAROL, CLIENT, HEATH, HEATHWITCH, MUC, ROOM, SECONDWITCH, THIRDWITCH,
     assert_policy_violation, assert_refused, groupchat, iq, join, open_room,
 };
-use super::support::{G, Harness, Out, SERVICE, el, from_stream};
+use super::support::{G, Harness, Out, SERVICE, el};
 use crate::delivery::HandlerError;
 use crate::muc::{ADMIN_NAMESPACE, USER_NAMESPACE};
-use crate::tests::declarations;
+use crate::tests::{declarations, from_stream};
 
 const SERVER: &str = "jabber:server";
 const BOB: &str = "bob@other.example/phone";

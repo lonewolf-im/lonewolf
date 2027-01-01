@@ -232,6 +232,38 @@ fn sent_copies_replace_owner_and_local_recipient_archive_ids() -> TestResult {
 }
 
 #[test]
+fn sent_copies_replace_archive_ids_in_any_spelling_of_the_address() -> TestResult {
+    let id = |by: &str| format!(r#"<stanza-id xmlns="urn:xmpp:sid:0" id="i" by="{by}"/>"#);
+    let kept = [
+        id("Alice@LOCALHOST/desk"),
+        id("alice@@"),
+        id("Bob@Remote"),
+        id("Room@conference"),
+    ]
+    .concat();
+    let payload = [
+        id("Alice@LOCALHOST"),
+        id("BOB@localhost"),
+        kept.clone(),
+        id("\u{ff22}ob@localhost."),
+    ]
+    .concat();
+    let original = parse(&format!("<message to='bob@localhost'>{payload}</message>"))?;
+    assert_copies(
+        &copies(&original, MessageRole::Sent, None)?,
+        &format!(r#"<message xmlns="jabber:client" to="bob@localhost">{kept}</message>"#),
+        MessageRole::Sent,
+        "",
+    )?;
+    assert_copies(
+        &copies(&original, MessageRole::Received, None)?,
+        &format!(r#"<message xmlns="jabber:client" to="bob@localhost">{payload}</message>"#),
+        MessageRole::Received,
+        "",
+    )
+}
+
+#[test]
 fn copies_exceeding_tree_limits_are_skipped() -> TestResult {
     for depth in [MAX_ELEMENT_DEPTH - 3, MAX_ELEMENT_DEPTH - 2] {
         let original = parse(&format!(

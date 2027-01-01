@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::invite::Invitation;
-use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, Skip, room_claims};
+use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, room_claims};
 use super::room::{
     Affiliation, AffiliationEntry, Changes, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry,
     Invited, Lapse, Lapsed, ListPage, Member, NO_VISIT, Occupant, Outgoing, Output, Payload,
@@ -27,9 +27,10 @@ use super::room::{
 };
 use super::{
     ADMIN_NAMESPACE, NAMESPACE, NOT_JOINED_STATUSES, OWNER_NAMESPACE, USER_NAMESPACE, disco, form,
-    presence, register, retained, voice,
+    presence, register, voice,
 };
 use crate::delivery::DeliveryError;
+use crate::retained::{self, Skip};
 use crate::service::ServiceSender;
 
 const CLIENT: StanzaNamespace = StanzaNamespace::Client;

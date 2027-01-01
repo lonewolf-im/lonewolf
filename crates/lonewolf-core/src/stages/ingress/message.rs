@@ -155,6 +155,7 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
     let archived = archive::archive_addressed(stage, routed, sender, recipient, liveness).await?;
     let archive::Archived {
         stanza,
+        unstamped,
         sent,
         received,
     } = match archived {
@@ -182,7 +183,7 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
         || (parties.local_recipient
             && !stage.router.message_observers(to.domainpart()).is_empty()))
     .then(|| stanza.clone());
-    let resolved = message::deliver_resolved(
+    let mut resolved = message::deliver_resolved(
         stage,
         stanza,
         kind,
@@ -196,6 +197,9 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
         },
     )
     .await?;
+    if let Some(unstamped) = unstamped {
+        resolved.outcome.refuse_as(unstamped);
+    }
     conclude(
         stage,
         session,

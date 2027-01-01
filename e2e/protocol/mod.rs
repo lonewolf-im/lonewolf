@@ -20,6 +20,7 @@ mod blocking;
 mod carbons;
 mod core;
 mod disco;
+mod mam;
 mod muc;
 mod offline;
 mod pep;

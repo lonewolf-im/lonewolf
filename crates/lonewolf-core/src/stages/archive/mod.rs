@@ -6,15 +6,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lonewolf_extension::archive::{
     ArchiveDirection, ArchiveHandler, ArchiveId, ArchiveReport, ArchiveRequest, PreparedEntry,
+    STANZA_ID_NAMESPACE, stanza_ids_by,
 };
-use lonewolf_extension::delivery::HandlerError;
+use lonewolf_extension::delivery::{DeliveryError, HandlerError};
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::archive::{ArchiveAppend, ArchiveError, ArchiveGuard, NewArchiveEntry};
 use lonewolf_storage::{Storage, StorageError, StorageErrorKind};
-use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, ChunkAllocator};
-use lonewolf_xmpp::jid::{Jid, JidError};
+use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator};
 use lonewolf_xmpp::stanza::{
-    Element, ElementRef, MessageType, StanzaErrorCondition, StanzaErrorText, StanzaType,
+    Element, MessageType, StanzaErrorCondition, StanzaErrorText, StanzaType,
 };
 
 use super::{Stage, StageFailure};
@@ -22,10 +22,11 @@ use crate::delivery::{report_failure, report_handler_failure, storage_failure};
 use crate::router::local::SessionLiveness;
 use crate::router::{RoutedStanza, RouterHandle};
 
-pub(crate) const STANZA_ID_NAMESPACE: &str = "urn:xmpp:sid:0";
-
 pub(crate) struct Archived<A: ChunkAllocator> {
+    /// Only the recipient may see it, because it can carry an ID of the recipient's archive.
     pub(crate) stanza: RoutedStanza<A>,
+    /// The message as the sender wrote it, when `stanza` is not that. Replies to the sender repeat this one.
+    pub(crate) unstamped: Option<RoutedStanza<A>>,
     pub(crate) sent: Option<ArchiveId>,
     /// Equals `sent` when both parties are one account, which has one entry.
     pub(crate) received: Option<ArchiveId>,
@@ -35,6 +36,7 @@ impl<A: ChunkAllocator> Archived<A> {
     pub(crate) fn none(stanza: RoutedStanza<A>) -> Self {
         Self {
             stanza,
+            unstamped: None,
             sent: None,
             received: None,
         }
@@ -160,14 +162,19 @@ pub(crate) async fn archive_addressed<A: ChunkAllocator + Clone>(
     if same_account {
         ids.received = ids.sent;
     }
-    let stanza = match recipient {
+    let stamped = match recipient {
         Some(recipient) if stage.router.archive_handler(recipient.domain()).is_some() => {
-            stamp(stage, routed, recipient, ids.received)?
+            stamped(stage, &routed, recipient, ids.received)?
         }
-        _ => routed,
+        _ => None,
+    };
+    let (stanza, unstamped) = match stamped {
+        Some(stamped) => (stamped, Some(routed)),
+        None => (routed, None),
     };
     Ok(ArchiveStep::Accepted(Archived {
         stanza,
+        unstamped,
         sent: ids.sent,
         received: ids.received,
     }))
@@ -182,13 +189,14 @@ async fn prepare<'a, A: ChunkAllocator + Clone>(
     received_at: SystemTime,
 ) -> Result<Result<PreparedSides<'a, A>, HandlerError>, StageFailure> {
     let view = routed.resolve()?;
-    let mut scratch = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
-    // The entry copies the stanza, so the scratch space holds whatever secret made the stanza ask for a wipe.
-    if routed.wipes_on_release() {
-        scratch.wipe_on_release();
-    }
     let mut prepared: PreparedSides<'a, A> = Vec::new();
     for side in sides.into_iter().flatten() {
+        // Each side needs the whole arena, or a large message could have an entry for only one of its parties.
+        let mut scratch = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
+        // The entry copies the stanza, so the scratch space holds whatever secret made the stanza ask for a wipe.
+        if routed.wipes_on_release() {
+            scratch.wipe_on_release();
+        }
         let peer = match side.direction {
             ArchiveDirection::Sent => view.to()?,
             ArchiveDirection::Received => view.from()?,
@@ -272,55 +280,22 @@ async fn append<A: ChunkAllocator + Clone>(
     Ok(ids)
 }
 
-/// Whether a stanza ID names the recipient, in any spelling that normalizes to its bare JID.
-fn names_recipient<A: ChunkAllocator + Clone, R: ArenaRead>(
-    child: &ElementRef<'_, R>,
-    recipient: &AccountKey,
-    scratch: &mut Option<Arena<A>>,
-    allocator: &A,
-) -> Result<bool, StageFailure> {
-    if child.name() != "stanza-id" || child.namespace() != STANZA_ID_NAMESPACE {
-        return Ok(false);
-    }
-    let Some(by) = child.attribute("by", "")? else {
-        return Ok(false);
-    };
-    if by == recipient.as_str() {
-        return Ok(true);
-    }
-    let scratch = match scratch {
-        Some(scratch) => scratch,
-        None => scratch.insert(Arena::try_new_in(
-            ArenaConfig::default(),
-            allocator.clone(),
-        )?),
-    };
-    match Jid::parse_in(by, scratch) {
-        Ok(jid) => Ok(jid.resolve(scratch)?.as_str() == recipient.as_str()),
-        Err(JidError::AllocationFailed(_)) => Err(StageFailure),
-        Err(_) => Ok(false),
-    }
-}
-
-/// Replaces every stanza ID that names the recipient with the server's own, or with none.
-fn stamp<A: ChunkAllocator + Clone>(
+/// The message with every stanza ID that names the recipient replaced with the server's own, or with none.
+/// None when that is the message itself.
+fn stamped<A: ChunkAllocator + Clone>(
     stage: &Stage<'_, A>,
-    routed: RoutedStanza<A>,
+    routed: &RoutedStanza<A>,
     recipient: &AccountKey,
     id: Option<ArchiveId>,
-) -> Result<RoutedStanza<A>, StageFailure> {
+) -> Result<Option<RoutedStanza<A>>, StageFailure> {
     let view = routed.resolve()?;
-    let mut forged = Vec::new();
-    let mut scratch = None;
-    for (position, child) in view.children()?.enumerate() {
-        if names_recipient(&child?, recipient, &mut scratch, stage.allocator)? {
-            forged.push(position);
-        }
-    }
+    let new_arena = || Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone());
+    let forged = stanza_ids_by(&view, &[recipient.as_str()], || Ok(new_arena()?))
+        .map_err(|DeliveryError| StageFailure)?;
     if forged.is_empty() && id.is_none() {
-        return Ok(routed);
+        return Ok(None);
     }
-    let mut arena = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
+    let mut arena = new_arena()?;
     if routed.wipes_on_release() {
         arena.wipe_on_release();
     }
@@ -347,7 +322,7 @@ fn stamp<A: ChunkAllocator + Clone>(
         builder = builder.child(own)?;
     }
     let stanza = builder.build()?;
-    Ok(RoutedStanza::from_parts(stanza, arena))
+    Ok(Some(RoutedStanza::from_parts(stanza, arena)))
 }
 
 #[cfg(test)]

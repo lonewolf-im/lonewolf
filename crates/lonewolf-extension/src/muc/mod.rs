@@ -15,7 +15,6 @@ mod owner;
 mod presence;
 mod register;
 mod render;
-mod retained;
 mod room;
 mod voice;
 
@@ -40,6 +39,7 @@ use prometheus_client::collector::Collector;
 
 use crate::delivery::{Failure, FailureKind, HandlerError};
 use crate::discovery::{Query, QueryKind};
+use crate::retained::RetainError;
 use crate::service::{RoomDestruction, ServiceContext, ServiceHandler, ServiceRoom};
 use crate::{
     Extension, ExtensionFactory, ExtensionFuture, HostOptions, OptionsError, RegistrationError,
@@ -55,7 +55,6 @@ use nick::Nick;
 use operator::{operator_destroy, operator_rooms, storage_error};
 use options::{MAX_AFFILIATIONS_PER_ROOM, MucOptions};
 use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza, relayed_answer};
-use retained::RetainError;
 use room::{
     AFFILIATION_BYTES_PER_ENTRY, Command, CommandKind, Forgotten, Forward, ForwardId, HistoryCopy,
     InfoTarget, MAX_REQUEST_ID_BYTES, QueueBudgets, RecordOwner, Refusal, Refused, Registry,
@@ -419,7 +418,9 @@ impl From<RetainError> for RoomRefusal {
         match error {
             RetainError::TooLarge | RetainError::TooManyDeclarations => Self::TooLarge,
             RetainError::BadRequest => StanzaErrorCondition::BadRequest.into(),
-            RetainError::Internal => StanzaErrorCondition::InternalServerError.into(),
+            RetainError::StanzaLimit | RetainError::Internal => {
+                StanzaErrorCondition::InternalServerError.into()
+            }
         }
     }
 }

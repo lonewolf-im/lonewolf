@@ -149,6 +149,7 @@ fn invalid_builtin_options_identify_the_host_and_extension() -> TestResult {
         ("roster", "max_pending_subscription_requests"),
         ("offline", "max_messages_per_account"),
         ("vcard", "max_bytes"),
+        ("mam", "max_archive_bytes"),
     ] {
         let names = [name.into()];
         for setting in [

@@ -2,11 +2,14 @@
 
 mod options;
 use std::error::Error;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use futures_executor::block_on;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::{RedbStorage, RedbWrite};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
+use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
 use lonewolf_xmpp::stanza::{Element, RoutedStanza};
 use parking_lot::Mutex as PlMutex;
 
@@ -28,6 +31,28 @@ pub(crate) fn declarations(count: usize) -> String {
     (0..count)
         .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
         .collect()
+}
+
+/// The stanza `xml` as it arrives on a stream whose default namespace is `namespace`.
+pub(crate) fn from_stream(namespace: &str, xml: &str) -> RoutedStanza<GlobalChunkAllocator> {
+    block_on(async {
+        let input = format!(
+            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='{namespace}'>{xml}"
+        );
+        let config = ParserConfig {
+            max_stanza_bytes: NonZeroUsize::new(4_194_304).unwrap(),
+            arena: ArenaConfig::default(),
+        };
+        let mut parser = XmppParser::new(input.as_bytes(), config, GlobalChunkAllocator);
+        assert!(matches!(
+            parser.next_event().await.unwrap(),
+            Some(StreamEvent::StreamStart { .. })
+        ));
+        let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await.unwrap() else {
+            panic!("expected a stanza");
+        };
+        RoutedStanza::from_parsed(parsed)
+    })
 }
 
 const ROUTE: IqRoute = IqRoute {

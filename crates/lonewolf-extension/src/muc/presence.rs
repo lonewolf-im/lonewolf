@@ -10,10 +10,10 @@ use lonewolf_xmpp::stanza::{Element, NodeRef, StanzaErrorCondition, StanzaRef};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::retained::{self, RetainError};
 use super::room::{HistoryRequest, RoomSecret};
 use super::{NAMESPACE, USER_NAMESPACE};
 use crate::delivery::DeliveryError;
+use crate::retained::{self, RetainError};
 
 pub(super) const MAX_RETAINED_PRESENCE_BYTES: usize = 2_048;
 const CEILING: NonZeroUsize = NonZeroUsize::new(MAX_RETAINED_PRESENCE_BYTES).unwrap();
@@ -134,12 +134,15 @@ pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
     let keep = |_: &str, namespace: &str| namespace != NAMESPACE && namespace != USER_NAMESPACE;
     retained::retain(view, keep, CEILING, build, scratch)
         .await
+        .map(Arc::from)
         .map_err(|error| match error {
             RetainError::TooLarge | RetainError::TooManyDeclarations => {
                 StanzaErrorCondition::NotAcceptable
             }
             RetainError::BadRequest => StanzaErrorCondition::BadRequest,
-            RetainError::Internal => StanzaErrorCondition::InternalServerError,
+            RetainError::StanzaLimit | RetainError::Internal => {
+                StanzaErrorCondition::InternalServerError
+            }
         })
 }
 

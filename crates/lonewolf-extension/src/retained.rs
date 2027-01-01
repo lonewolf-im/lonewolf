@@ -3,14 +3,13 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::pin;
-use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::parser::{
     INGRESS_NAMESPACE_BINDINGS, MAX_NAMESPACE_BINDINGS, Parsed, STREAM_HEADER_NAMESPACE_BINDINGS,
 };
-use lonewolf_xmpp::stanza::{Element, Stanza, StanzaNamespace, StanzaRef};
+use lonewolf_xmpp::stanza::{BuildError, Element, Stanza, StanzaNamespace, StanzaRef};
 
 use crate::delivery::DeliveryError;
 use crate::detached::{self, EncodeError, Inherited};
@@ -29,16 +28,53 @@ const _: () = assert!(
 );
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RetainError {
+pub(crate) enum RetainError {
     TooLarge,
     TooManyDeclarations,
     BadRequest,
+    /// The copy has more attributes than an element can have, or exceeds another limit of a stanza.
+    StanzaLimit,
     Internal,
 }
 
 impl From<DeliveryError> for RetainError {
     fn from(_: DeliveryError) -> Self {
         Self::Internal
+    }
+}
+
+impl From<BuildError> for RetainError {
+    fn from(error: BuildError) -> Self {
+        if error.exceeds_stanza_limit() {
+            Self::StanzaLimit
+        } else {
+            Self::Internal
+        }
+    }
+}
+
+/// Walks the ascending positions of the dropped children while the children are visited in order,
+/// so each child costs one comparison however many children a message carries.
+pub(crate) struct Skip<'a> {
+    claims: &'a [usize],
+    position: usize,
+}
+
+impl<'a> Skip<'a> {
+    pub(crate) fn new(claims: &'a [usize]) -> Self {
+        Self {
+            claims,
+            position: 0,
+        }
+    }
+
+    pub(crate) fn keeps_next(&mut self) -> bool {
+        let dropped = self.claims.first() == Some(&self.position);
+        if dropped {
+            self.claims = &self.claims[1..];
+        }
+        self.position += 1;
+        !dropped
     }
 }
 
@@ -53,8 +89,7 @@ fn copy_children<A: ChunkAllocator, R: ArenaRead>(
         |child| keep(child.name(), child.namespace()),
         limit,
         arena,
-    )
-    .map_err(internal)?
+    )?
     .ok_or(RetainError::TooLarge)
 }
 
@@ -73,9 +108,9 @@ fn check_next_hop<A: ChunkAllocator, R: ArenaRead>(
 ) -> Result<(), RetainError> {
     let mut copy = Stanza::builder_in(view.stanza_type(), StanzaNamespace::Client, arena);
     for child in children {
-        copy = copy.child(*child).map_err(internal)?;
+        copy = copy.child(*child)?;
     }
-    let copy = copy.build().map_err(internal)?;
+    let copy = copy.build()?;
     let extent = copy
         .resolve(&*arena)
         .map_err(internal)?
@@ -93,32 +128,29 @@ fn check_next_hop<A: ChunkAllocator, R: ArenaRead>(
 /// Encodes the top-level children that `keep` accepts by name and namespace, or an empty string when it accepts none.
 /// `keep` sees the children in order and in the client namespace, whatever namespace the stanza arrived in, until
 /// the copies pass `limit`.
-pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
+pub(crate) async fn retain<A: ChunkAllocator, R: ArenaRead>(
     view: &StanzaRef<'_, R>,
     keep: impl FnMut(&str, &str) -> bool,
     limit: NonZeroUsize,
     build: &mut Arena<A>,
     scratch: &mut Arena<A>,
-) -> Result<Arc<str>, RetainError> {
+) -> Result<String, RetainError> {
     let children = if view.namespace() == StanzaNamespace::Client {
         copy_children(view, keep, limit.get(), build)?
     } else {
-        let rescoped = view
-            .rescope_in(StanzaNamespace::Client, scratch)
-            .map_err(internal)?;
+        let rescoped = view.rescope_in(StanzaNamespace::Client, scratch)?;
         let rescoped = rescoped.resolve(&*scratch).map_err(internal)?;
         copy_children(&rescoped, keep, limit.get(), build)?
     };
     if children.is_empty() {
-        return Ok(Arc::default());
+        return Ok(String::new());
     }
     check_next_hop(view, &children, limit.get(), build)?;
-    let mut wrapper =
-        Element::builder_in("retained", RETAINED_NAMESPACE, build).map_err(internal)?;
+    let mut wrapper = Element::builder_in("retained", RETAINED_NAMESPACE, build)?;
     for child in children {
-        wrapper = wrapper.child(child).map_err(internal)?;
+        wrapper = wrapper.child(child)?;
     }
-    let wrapper = wrapper.build().map_err(internal)?;
+    let wrapper = wrapper.build()?;
     let root = wrapper.resolve(&*build).map_err(internal)?;
     let lang = view.lang().map_err(internal)?;
     detached::encode(
@@ -131,16 +163,17 @@ pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
         |root| root.name() == "retained",
     )
     .await
-    .map(Arc::from)
     .map_err(|error| match error {
         EncodeError::TooLarge { .. } => RetainError::TooLarge,
         EncodeError::InvalidSpace | EncodeError::InheritedSpace => RetainError::BadRequest,
-        _ => RetainError::Internal,
+        EncodeError::TooManyAttributes => RetainError::StanzaLimit,
+        EncodeError::Build(error) => error.into(),
+        EncodeError::Internal => RetainError::Internal,
     })
 }
 
 /// Parses a retained document with one poll: an in-memory parse never waits, and a source builds its stanzas synchronously.
-pub(super) fn parse(
+pub(crate) fn parse(
     xml: &str,
     limit: NonZeroUsize,
 ) -> Result<Option<Parsed<Element, GlobalChunkAllocator>>, DeliveryError> {
@@ -161,8 +194,8 @@ mod tests {
     use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
     use lonewolf_xmpp::stanza::RoutedStanza;
 
-    use super::{RetainError, retain};
-    use crate::muc::tests::support::from_stream;
+    use super::{RetainError, Skip, retain};
+    use crate::tests::from_stream;
 
     const LIMIT: usize = 2_048;
 
@@ -177,7 +210,6 @@ mod tests {
         );
         let limit = NonZeroUsize::new(LIMIT).unwrap();
         futures_executor::block_on(retain(&view, keep, limit, &mut build, &mut scratch))
-            .map(|xml| xml.to_string())
     }
 
     fn message(namespace: &str, children: &str) -> RoutedStanza<GlobalChunkAllocator> {
@@ -222,5 +254,15 @@ mod tests {
             assert_eq!(retained(text).unwrap().len(), LIMIT);
             assert_eq!(retained(text + 1), Err(RetainError::TooLarge));
         }
+    }
+
+    #[test]
+    fn skipping_claimed_children_is_linear() {
+        let claims = [0, 3, 4, 99_999];
+        let mut skip = Skip::new(&claims);
+        let kept: Vec<usize> = (0..100_000).filter(|_| skip.keeps_next()).collect();
+        assert_eq!(kept.len(), 100_000 - claims.len());
+        assert!(kept.iter().all(|position| !claims.contains(position)));
+        assert!(skip.claims.is_empty(), "every claim was consumed once");
     }
 }

@@ -31,6 +31,8 @@
 # Add blocking again to enforce the stored lists.
 # Remove pep to stop clients from storing data here for their contacts and other devices, such as avatars.
 # Data that they already stored stays in the database.
+# Add mam to keep a copy of each user's messages in the database, where they are not encrypted.
+# Clients cannot read these copies. Removing mam again keeps the ones already stored.
 # extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking", "pep"]
 
 # Quote domain names that contain dots in TOML table headers.
@@ -41,8 +43,8 @@
 # federation = true
 
 # Stored profiles are public to authenticated local users and users of federated domains.
-# The list below is an example that also enables muc, which is off by default.
-# extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking", "pep", "muc"]
+# The list below is an example that also enables muc and mam, which are off by default.
+# extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking", "pep", "muc", "mam"]
 
 # Adjust roster limits to bound stored contacts and requests awaiting approval.
 # Keep roster in this host's extension list when configuring these limits.
@@ -60,6 +62,12 @@
 # Keep offline in this host's extension list when configuring its limit.
 # [hosts."example.com".offline]
 # max_messages_per_account = 100
+
+# Limit the bytes of messages that each account keeps in its archive. Raise this to keep longer histories.
+# Use a value from 1_048_576 to 1_073_741_824. When an archive is full, each new message removes the oldest ones.
+# Keep mam in this host's extension list when configuring this limit.
+# [hosts."example.com".mam]
+# max_archive_bytes = 16_777_216
 
 # Increase the vCard write budget for larger profiles, within 1 to 1048576 bytes.
 # The budget counts serialized UTF-8 XML, including materialized

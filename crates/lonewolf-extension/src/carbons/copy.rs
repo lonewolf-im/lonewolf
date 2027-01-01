@@ -3,18 +3,17 @@
 use std::io::Write;
 
 use lonewolf_storage::account::AccountKey;
-use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{
     BuildError, Element, MessageType, RoutedStanza, Stanza, StanzaNamespace, StanzaType, forwarding,
 };
 
 use super::NAMESPACE;
-use crate::archive::ArchiveId;
+use crate::archive::{ArchiveId, STANZA_ID_NAMESPACE, stanza_ids_by};
 use crate::delivery::{DeliveryError, HostLookup};
 use crate::observer::MessageRole;
-
-const STANZA_ID_NAMESPACE: &str = "urn:xmpp:sid:0";
+use crate::retained::Skip;
 
 pub struct Original<'a, A: ChunkAllocator> {
     pub stanza: &'a RoutedStanza<A>,
@@ -43,6 +42,20 @@ pub fn build<A: ChunkAllocator>(
     if original.stanza.wipes_on_release() {
         arena.wipe_on_release();
     }
+    let replaced = match original.role {
+        MessageRole::Received => Vec::new(),
+        MessageRole::Sent => {
+            let recipient = view
+                .to()?
+                .filter(|to| hosts.is_local_host(to.domainpart()))
+                .map_or(owner.as_str(), |to| to.bare().as_str());
+            stanza_ids_by(&view, &[owner.as_str(), recipient], || {
+                Ok(Arena::<GlobalChunkAllocator>::try_new(
+                    ArenaConfig::default(),
+                )?)
+            })?
+        }
+    };
     let stanzas = (|| -> Result<Vec<Stanza>, BuildError> {
         let inner = match original.role {
             MessageRole::Received => view.to_element_in(&mut arena)?,
@@ -60,17 +73,9 @@ pub fn build<A: ChunkAllocator>(
                 } else {
                     None
                 };
-                let recipient = view
-                    .to()?
-                    .filter(|to| hosts.is_local_host(to.domainpart()))
-                    .map(|to| to.bare().as_str());
-                let mut builder = view.to_element_builder_in_filtered(&mut arena, |child| {
-                    if child.name() != "stanza-id" || child.namespace() != STANZA_ID_NAMESPACE {
-                        return Ok(true);
-                    }
-                    let by = child.attribute("by", "")?;
-                    Ok(by != Some(owner.as_str()) && (recipient.is_none() || by != recipient))
-                })?;
+                let mut kept = Skip::new(&replaced);
+                let mut builder =
+                    view.to_element_builder_in_filtered(&mut arena, |_| Ok(kept.keeps_next()))?;
                 if let Some(id) = archive_id {
                     builder = builder.child(id)?;
                 }

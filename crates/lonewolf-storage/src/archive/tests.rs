@@ -1984,7 +1984,11 @@ fn shutdown_with_waiting_appends_leaves_whole_messages() -> TestResult {
         let storage = RedbStorage::open(&path)?;
         block_on(seed(&storage))?;
         let _appends = (0..20)
-            .map(|index| Ok(waiting(&storage, message(&index.to_string())?)))
+            .map(|index| {
+                let mut append = Box::pin(storage.append_archive(message(&index.to_string())?));
+                let _ = poll(append.as_mut());
+                Ok(append)
+            })
             .collect::<TestResult<Vec<_>>>()?;
     }
     let deadline = Instant::now() + TIMEOUT;

@@ -140,6 +140,20 @@ pub(crate) async fn encode<A: ChunkAllocator>(
     left_out: Option<&str>,
     check: impl FnOnce(&ElementRef<'_, Arena<GlobalChunkAllocator>>) -> bool,
 ) -> Result<String, EncodeError> {
+    let document = write(element, inherited, limit, ceiling, scratch, left_out)?;
+    prove(&document, ceiling, check).await?;
+    Ok(document)
+}
+
+/// The first half of [`encode`], for a caller that lets other tasks run before [`prove`], the second one.
+pub(crate) fn write<A: ChunkAllocator>(
+    element: &ElementRef<'_, Arena<A>>,
+    inherited: Inherited<'_>,
+    limit: usize,
+    ceiling: Option<NonZeroUsize>,
+    scratch: &mut Arena<A>,
+    left_out: Option<&str>,
+) -> Result<String, EncodeError> {
     check_space(element).map_err(|error| match error {
         SpaceError::Invalid => EncodeError::InvalidSpace,
         SpaceError::Access => EncodeError::Internal,
@@ -203,9 +217,16 @@ pub(crate) async fn encode<A: ChunkAllocator>(
         .resolve(scratch)
         .map_err(|_| EncodeError::Internal)?;
     output.write(&materialized)?;
-    let document = output.output.ok_or(EncodeError::Internal)?;
+    output.output.ok_or(EncodeError::Internal)
+}
+
+pub(crate) async fn prove(
+    document: &str,
+    ceiling: Option<NonZeroUsize>,
+    check: impl FnOnce(&ElementRef<'_, Arena<GlobalChunkAllocator>>) -> bool,
+) -> Result<(), EncodeError> {
     let ceiling = ceiling.unwrap_or(NonZeroUsize::MAX);
-    let parsed = parse_document(&document, ceiling)
+    let parsed = parse_document(document, ceiling)
         .await
         .map_err(|error| match error {
             ParseError::SizeLimitExceeded { .. } => EncodeError::TooLarge {
@@ -224,7 +245,7 @@ pub(crate) async fn encode<A: ChunkAllocator>(
     if !has_context(&root) || !check(&root) {
         return Err(EncodeError::Internal);
     }
-    Ok(document)
+    Ok(())
 }
 
 /// Parses a document that [`encode`] produced and requires its root context attributes.

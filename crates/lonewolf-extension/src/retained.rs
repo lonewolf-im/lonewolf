@@ -6,6 +6,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator};
+use lonewolf_util::core_dispatcher::yield_to_runtime;
 use lonewolf_xmpp::parser::{
     INGRESS_NAMESPACE_BINDINGS, MAX_NAMESPACE_BINDINGS, Parsed, STREAM_HEADER_NAMESPACE_BINDINGS,
 };
@@ -26,6 +27,13 @@ const _: () = assert!(
     MAX_COPY_DECLARATIONS + STREAM_HEADER_NAMESPACE_BINDINGS <= MAX_NAMESPACE_BINDINGS,
     "the next hop must accept every copy"
 );
+
+/// Lets other tasks run between two steps with a long document, because each can take milliseconds.
+pub(crate) async fn pause(document_bytes: usize) {
+    if document_bytes > 8_192 {
+        yield_to_runtime().await;
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RetainError {
@@ -97,6 +105,8 @@ fn internal<E>(_: E) -> RetainError {
     RetainError::Internal
 }
 
+/// Returns the length of a stanza like `view` with `children`.
+///
 /// Refuses `children` that would make a stanza like `view` exceed a limit once it is written for another server.
 /// Measures the copy rather than the stanza that arrived, because the next hop checks the copy.
 /// What the room adds is left out, because it stands beside `children` and declares one namespace.
@@ -105,7 +115,7 @@ fn check_next_hop<A: ChunkAllocator, R: ArenaRead>(
     children: &[Element],
     limit: usize,
     arena: &mut Arena<A>,
-) -> Result<(), RetainError> {
+) -> Result<usize, RetainError> {
     let mut copy = Stanza::builder_in(view.stanza_type(), StanzaNamespace::Client, arena);
     for child in children {
         copy = copy.child(*child)?;
@@ -121,7 +131,7 @@ fn check_next_hop<A: ChunkAllocator, R: ArenaRead>(
     } else if extent.declarations > MAX_COPY_DECLARATIONS {
         Err(RetainError::TooManyDeclarations)
     } else {
-        Ok(())
+        Ok(extent.len)
     }
 }
 
@@ -145,7 +155,7 @@ pub(crate) async fn retain<A: ChunkAllocator, R: ArenaRead>(
     if children.is_empty() {
         return Ok(String::new());
     }
-    check_next_hop(view, &children, limit.get(), build)?;
+    pause(check_next_hop(view, &children, limit.get(), build)?).await;
     let mut wrapper = Element::builder_in("retained", RETAINED_NAMESPACE, build)?;
     for child in children {
         wrapper = wrapper.child(child)?;
@@ -153,23 +163,22 @@ pub(crate) async fn retain<A: ChunkAllocator, R: ArenaRead>(
     let wrapper = wrapper.build()?;
     let root = wrapper.resolve(&*build).map_err(internal)?;
     let lang = view.lang().map_err(internal)?;
-    detached::encode(
-        &root,
-        Inherited { lang, space: None },
-        limit.get(),
-        Some(limit),
-        scratch,
-        None,
-        |root| root.name() == "retained",
-    )
-    .await
-    .map_err(|error| match error {
+    let inherited = Inherited { lang, space: None };
+    let refusal = |error| match error {
         EncodeError::TooLarge { .. } => RetainError::TooLarge,
         EncodeError::InvalidSpace | EncodeError::InheritedSpace => RetainError::BadRequest,
         EncodeError::TooManyAttributes => RetainError::StanzaLimit,
         EncodeError::Build(error) => error.into(),
         EncodeError::Internal => RetainError::Internal,
-    })
+    };
+    let document = detached::write(&root, inherited, limit.get(), Some(limit), scratch, None)
+        .map_err(refusal)?;
+    pause(document.len()).await;
+    detached::prove(&document, Some(limit), |root| root.name() == "retained")
+        .await
+        .map_err(refusal)?;
+    pause(document.len()).await;
+    Ok(document)
 }
 
 /// Parses a retained document with one poll: an in-memory parse never waits, and a source builds its stanzas synchronously.
@@ -189,7 +198,10 @@ pub(crate) fn parse(
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::num::NonZeroUsize;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
 
     use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
     use lonewolf_xmpp::stanza::RoutedStanza;
@@ -242,6 +254,21 @@ mod tests {
             });
             assert_eq!(result, Err(RetainError::TooLarge));
             assert_eq!(seen, LIMIT / 500);
+        }
+    }
+
+    #[test]
+    fn a_long_document_lets_other_tasks_run_after_each_step() {
+        for (text, polls) in [(8_000, 1), (8_200, 4)] {
+            let stanza = message("jabber:client", &format!("<x:a>{}</x:a>", "t".repeat(text)));
+            let view = stanza.resolve().unwrap();
+            let mut build = Arena::try_new(ArenaConfig::default()).unwrap();
+            let mut scratch = Arena::try_new(ArenaConfig::default()).unwrap();
+            let limit = NonZeroUsize::new(16_384).unwrap();
+            let mut document = pin!(retain(&view, |_, _| true, limit, &mut build, &mut scratch));
+            let mut context = Context::from_waker(Waker::noop());
+            let ready = (1..=4).find(|_| document.as_mut().poll(&mut context).is_ready());
+            assert_eq!(ready, Some(polls));
         }
     }
 

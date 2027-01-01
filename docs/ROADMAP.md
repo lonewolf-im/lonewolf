@@ -59,8 +59,8 @@ numbers or require unrelated features to ship together.
 
 ## Current development foundation
 
-The workspace version is 0.4.5. The [release notes](https://github.com/lonewolf-im/lonewolf/releases/tag/v0.4.5) describe
-the changes since v0.4.4. Development releases do not imply full server compliance.
+The workspace version is 0.4.6. The [release notes](https://github.com/lonewolf-im/lonewolf/releases/tag/v0.4.6) describe
+the changes since v0.4.5. Development releases do not imply full server compliance.
 
 The foundation includes local and federated routing, roster and subscriptions,
 presence, offline storage and replay, STARTTLS and direct TLS, authentication,

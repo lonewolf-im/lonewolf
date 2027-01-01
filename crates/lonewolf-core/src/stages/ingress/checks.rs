@@ -11,7 +11,7 @@ use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::stanza::{RoutedStanza, StanzaKind, StanzaRef, StanzaType};
 
 use super::Origin;
-use crate::delivery::{RouterDelivery, report_failure, storage_failure};
+use crate::delivery::{CopiedSessions, RouterDelivery, report_failure, storage_failure};
 use crate::order::Ticket;
 use crate::router::local::SessionHandle;
 use crate::router::{Destination, RouterHandle};
@@ -343,7 +343,7 @@ pub(crate) async fn observe_message<A: ChunkAllocator + Clone>(
         stanza,
         archived,
         rejection,
-        role: None,
+        copied: None,
     };
     observe_from(stage, session.as_ref(), parties, observed, outcome).await;
 }
@@ -353,8 +353,8 @@ pub(crate) struct Observed<'a, A: ChunkAllocator> {
     /// The sender's and the recipient's archive entries.
     pub(crate) archived: (Option<ArchiveId>, Option<ArchiveId>),
     pub(crate) rejection: Option<&'a RoutedStanza<A>>,
-    /// None observes the message for both parties.
-    pub(crate) role: Option<MessageRole>,
+    /// Learns which of the recipient's sessions get a copy.
+    pub(crate) copied: Option<&'a CopiedSessions>,
 }
 
 pub(crate) async fn observe_from<A: ChunkAllocator + Clone>(
@@ -368,7 +368,7 @@ pub(crate) async fn observe_from<A: ChunkAllocator + Clone>(
         stanza,
         archived,
         rejection,
-        role,
+        copied,
     } = observed;
     let outcome = MessageOutcome::from(&*delivery_outcome);
     let (admitted, copies) = match delivery_outcome {
@@ -394,9 +394,10 @@ pub(crate) async fn observe_from<A: ChunkAllocator + Clone>(
         stage.allocator,
         session.cloned(),
     );
-    if let Some(session) = session
-        && role != Some(MessageRole::Received)
-    {
+    if let (Some(recipient), Some(copied)) = (&parties.recipient, copied) {
+        delivery.record_copies(recipient, copied);
+    }
+    if let Some(session) = session {
         observe::message(
             stage,
             &delivery,
@@ -416,8 +417,7 @@ pub(crate) async fn observe_from<A: ChunkAllocator + Clone>(
         )
         .await;
     }
-    if role != Some(MessageRole::Sent)
-        && matches!(outcome, MessageOutcome::Routed | MessageOutcome::Stored)
+    if matches!(outcome, MessageOutcome::Routed | MessageOutcome::Stored)
         && let Some(recipient) = parties.recipient.as_ref()
     {
         if let Some(copies) = copies {

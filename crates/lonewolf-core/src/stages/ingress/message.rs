@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lonewolf_extension::archive::ArchiveId;
-use lonewolf_extension::observer::MessageRole;
 use lonewolf_extension::policy::Verdict;
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::{
@@ -248,39 +247,29 @@ async fn conclude<A: ChunkAllocator + Clone + 'static>(
         )?),
         _ => None,
     };
-    let observed = |role| {
-        stanza.map(|stanza| Observed {
+    let (ticket, stored) = match turn {
+        Turn::Released => (None, None),
+        Turn::Held(ticket) => (Some(ticket), None),
+        Turn::Stored {
+            first,
+            copied,
+            rerouting,
+        } => (Some(first), Some((copied, rerouting))),
+    };
+    if let Some(stanza) = stanza {
+        let observed = Observed {
             stanza,
             archived,
             rejection: rejection.as_ref(),
-            role,
-        })
-    };
-    let mut role = None;
-    let ticket = match turn {
-        Turn::Released => None,
-        Turn::Held(ticket) => Some(ticket),
-        Turn::Stored { first, rerouting } => {
-            // A newer message of the sender can turn before the second place, so its copies must not wait for that place.
-            if !parties.same_account
-                && let Some(observed) = observed(Some(MessageRole::Sent))
-            {
-                checks::observe_from(stage, session, parties, observed, &mut outcome).await;
-                role = Some(MessageRole::Received);
-            }
-            drop(first);
-            let admission = message::finish_rerouting(rerouting).await?;
-            outcome = DeliveryOutcome::Stored {
-                admitted: admission.admitted,
-                copies: admission.copies,
-            };
-            admission.ticket
-        }
-    };
-    if let Some(observed) = observed(role) {
+            copied: stored.as_ref().map(|(copied, _)| copied),
+        };
         checks::observe_from(stage, session, parties, observed, &mut outcome).await;
     }
+    // The rerouting waits for a turn, so this one must end first.
     drop(ticket);
+    if let Some((_, rerouting)) = stored {
+        message::finish_rerouting(rerouting).await?;
+    }
     let disposition = match outcome {
         DeliveryOutcome::Rejected {
             stanza,

@@ -12,8 +12,8 @@ use lonewolf_xmpp::stanza::{MessageType, StanzaErrorCondition, StanzaType};
 
 use super::{Stage, StageFailure};
 use crate::delivery::{
-    EffectsError, Pending, StoreAdmission, StoredDelivery, commit_and_store, report_failure,
-    report_handler_failure, storage_failure,
+    CopiedSessions, EffectsError, Pending, StoreAdmission, StoredDelivery, commit_and_store,
+    report_failure, report_handler_failure, storage_failure,
 };
 use crate::order::Ticket;
 use crate::router::local::SessionLiveness;
@@ -67,6 +67,7 @@ pub(crate) enum Turn {
     /// The message is stored offline, and its second place waits for the first one.
     Stored {
         first: Ticket,
+        copied: CopiedSessions,
         rerouting: Rerouting,
     },
 }
@@ -331,8 +332,16 @@ async fn deliver_unrecorded<A: ChunkAllocator + Clone + 'static>(
                     drop(admission.ticket.take());
                 }
                 let first = &mut admission.ticket;
-                return store_resolved(stage, routed, missing_recipient, source, liveness, first)
-                    .await;
+                return store_resolved(
+                    stage,
+                    routed,
+                    missing_recipient,
+                    source,
+                    liveness,
+                    first,
+                    recipients,
+                )
+                .await;
             }
             let condition = match error {
                 RouterError::Busy
@@ -385,6 +394,7 @@ async fn store<A: ChunkAllocator + Clone + 'static>(
         source,
         liveness,
         &mut None,
+        None,
     )
     .await
     .map(|resolved| resolved.outcome)
@@ -397,8 +407,16 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
     source: Option<&AccountKey>,
     liveness: Option<&SessionLiveness>,
     first: &mut Option<Ticket>,
+    recipients: Option<Vec<SessionId>>,
 ) -> Result<Resolved<A>, StageFailure> {
-    let (report_ordered, ordered) = first.is_some().then(oneshot::channel).unzip();
+    let (report_ordered, ordered) = first
+        .is_some()
+        .then(|| {
+            let (report, ordered) = oneshot::channel();
+            let copied = CopiedSessions::default();
+            ((report, copied.clone()), (ordered, copied))
+        })
+        .unzip();
     let recipient = AccountKey::try_from(routed.resolve()?.to()?.ok_or(StageFailure)?.bare())
         .map_err(|_| StageFailure)?;
     let Some(handler) = stage.router.message_handler(recipient.domain()).cloned() else {
@@ -580,15 +598,19 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
             },
         )),
         StorePreparation::Committed(rerouting) => {
-            if let Some(ordered) = ordered
+            if let Some((ordered, copied)) = ordered
                 && ordered.await.is_ok()
                 && let Some(first) = first.take()
             {
                 return Ok(Resolved {
-                    turn: Turn::Stored { first, rerouting },
+                    turn: Turn::Stored {
+                        first,
+                        copied,
+                        rerouting,
+                    },
                     ..Resolved::plain(DeliveryOutcome::Stored {
                         admitted: Admitted::None,
-                        copies: None,
+                        copies: recipients,
                     })
                 });
             }

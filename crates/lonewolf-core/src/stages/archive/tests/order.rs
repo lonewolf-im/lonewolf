@@ -6,11 +6,16 @@ use futures_util::FutureExt;
 use futures_util::future::{join, join_all, join3};
 use lonewolf_admin::AccountDeleter;
 use lonewolf_extension::delivery::SessionTag;
+use lonewolf_storage::WriteTransaction;
 use lonewolf_storage::account::AccountReads;
+use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
 use lonewolf_storage::offline::OfflineReads;
+use lonewolf_storage::roster::RosterJid;
+use lonewolf_xmpp::stanza::StanzaType;
 
 use super::*;
 use crate::account_deletion;
+use crate::router::MailboxEntry;
 
 const CAROL: &str = "carol@localhost";
 const PLAIN: &str = "dave@plain.test";
@@ -40,14 +45,20 @@ impl Fixture {
     }
 }
 
+fn is_message(stanza: &RoutedStanza<Allocator>) -> bool {
+    stanza
+        .resolve()
+        .is_ok_and(|view| matches!(view.stanza_type(), StanzaType::Message(_)))
+}
+
 fn own_ids(
-    session: &Registration<Allocator>,
+    received: Vec<MailboxEntry<Allocator>>,
     owner: &str,
     find: impl Fn(&RoutedStanza<Allocator>) -> TestResult<Vec<(String, String)>>,
 ) -> TestResult<Vec<ArchiveId>> {
-    session
-        .take_queued()
+    received
         .iter()
+        .filter(|entry| is_message(&entry.stanza))
         .map(|entry| {
             let ids = find(&entry.stanza)?;
             let (_, id) = ids.iter().find(|(by, _)| by == owner).ok_or("no ID")?;
@@ -56,22 +67,40 @@ fn own_ids(
         .collect()
 }
 
-fn copied_ids(copy: &RoutedStanza<Allocator>) -> TestResult<Vec<(String, String)>> {
-    let view = copy.resolve()?;
-    let sent = view.child("sent", "urn:xmpp:carbons:2")?.ok_or("sent")?;
-    let forwarded = sent
-        .child("forwarded", "urn:xmpp:forward:0")?
-        .ok_or("forwarded")?;
-    let message = forwarded
-        .child("message", "jabber:client")?
-        .ok_or("message")?;
-    let id = message
-        .child("stanza-id", STANZA_ID_NAMESPACE)?
-        .ok_or("stanza-id")?;
-    Ok(vec![(
-        id.attribute("by", "")?.ok_or("by")?.into(),
-        id.attribute("id", "")?.ok_or("id")?.into(),
-    )])
+/// Finds the IDs in a copy of either role, or in the message itself.
+fn carried_ids(stanza: &RoutedStanza<Allocator>) -> TestResult<Vec<(String, String)>> {
+    let view = stanza.resolve()?;
+    for role in ["sent", "received"] {
+        if let Some(copy) = view.child(role, "urn:xmpp:carbons:2")? {
+            let message = copy
+                .child("forwarded", "urn:xmpp:forward:0")?
+                .ok_or("forwarded")?
+                .child("message", "jabber:client")?
+                .ok_or("message")?;
+            let id = message
+                .child("stanza-id", STANZA_ID_NAMESPACE)?
+                .ok_or("stanza-id")?;
+            return Ok(vec![(
+                id.attribute("by", "")?.ok_or("by")?.into(),
+                id.attribute("id", "")?.ok_or("id")?.into(),
+            )]);
+        }
+    }
+    stanza_ids(stanza)
+}
+
+/// Returns what the session received before it came online.
+async fn come_online(
+    session: &Registration<Allocator>,
+    priority: i8,
+) -> TestResult<Vec<MailboxEntry<Allocator>>> {
+    let xml = format!("<presence from='{}'/>", session.full_jid());
+    let presence = RoutedStanza::from_parsed(parse(&xml, GlobalChunkAllocator).await?);
+    let change = session
+        .handle()
+        .set_presence(Some(priority), presence, None)
+        .await?;
+    Ok(change.preceding)
 }
 
 #[test]
@@ -185,7 +214,7 @@ fn a_newer_message_is_archived_and_delivered_after_an_older_one() -> TestResult 
                 newer?;
                 let ids = fixture.ids(BOB).await?;
                 assert_eq!(ids.len(), 2);
-                assert_eq!(own_ids(&bob, BOB, stanza_ids)?, ids);
+                assert_eq!(own_ids(bob.take_queued(), BOB, stanza_ids)?, ids);
                 drop(bob);
                 fixture.finish().await?;
             }
@@ -219,7 +248,7 @@ fn concurrent_messages_arrive_in_the_order_of_their_archive_ids() -> TestResult 
                 sent.into_iter().collect::<TestResult<Vec<_>>>()?;
                 let ids = fixture.ids(BOB).await?;
                 assert_eq!(ids.len(), senders.len());
-                assert_eq!(own_ids(&bob, BOB, stanza_ids)?, ids);
+                assert_eq!(own_ids(bob.take_queued(), BOB, stanza_ids)?, ids);
                 drop((senders, bob));
                 fixture.finish().await?;
             }
@@ -329,7 +358,11 @@ fn carbons_copies_arrive_in_the_order_of_the_senders_archive_ids() -> TestResult
             newer?;
             let ids = fixture.ids(ALICE).await?;
             assert_eq!(ids.len(), 2);
-            assert_eq!(own_ids(&tablet, ALICE, copied_ids)?, ids, "{bob_is_online}");
+            assert_eq!(
+                own_ids(tablet.take_queued(), ALICE, carried_ids)?,
+                ids,
+                "{bob_is_online}"
+            );
             assert_eq!(carol.take_queued().len(), 1);
             drop((desk, phone, tablet, bob, carol));
             fixture.finish().await?;
@@ -412,8 +445,160 @@ fn messages_are_stored_offline_in_the_order_of_their_archive_ids() -> TestResult
 }
 
 #[test]
-fn only_an_archived_message_stored_offline_keeps_its_second_turn_until_its_copies_are_queued()
--> TestResult {
+fn every_resource_gets_a_message_stored_offline_before_a_newer_one() -> TestResult {
+    run(async {
+        let plain = &[ARCHIVE, CARBONS, HELD_OFFLINE][..];
+        let blocking = &[ARCHIVE, CARBONS, HELD_OFFLINE, BLOCKING][..];
+        let direct = ("carol@localhost/desk", "bob@localhost/tablet");
+        let sent_copy = ("bob@localhost/desk", "carol@localhost/phone");
+        for (names, from, (newer_from, newer_to), priority) in [
+            (plain, "alice@localhost/desk", direct, None),
+            (plain, "alice@localhost/desk", direct, Some(-1)),
+            (blocking, "alice@localhost/desk", direct, None),
+            (plain, "alice@localhost/desk", sent_copy, Some(-1)),
+            (plain, "bob@localhost/laptop", direct, None),
+            (blocking, "bob@localhost/laptop", direct, None),
+        ] {
+            let fixture = Fixture::new(names)?;
+            fixture.accounts(&[ALICE, BOB, CAROL]).await?;
+            let first = fixture.session(from).await?;
+            let second = fixture.session(newer_from).await?;
+            let phone = fixture.session("carol@localhost/phone").await?;
+            let tablet = fixture.session("bob@localhost/tablet").await?;
+            tablet.handle().tag(SessionTag::Carbons).await?;
+            if let Some(priority) = priority {
+                come_online(&tablet, priority).await?;
+            }
+            let (older, newer) = (Origin::Session(&first), Origin::Session(&second));
+            let (gate, reached, resume) = Gate::new();
+            *fixture.offline.gate.lock() = Some(gate);
+            let older = Box::pin(fixture.send(&older, chat(from, BOB, "").await?));
+            let Either::Right((Ok(()), older)) = select(older, reached).await else {
+                return Err("the message was not stored offline".into());
+            };
+            let newer_stanza = chat(newer_from, newer_to, "").await?;
+            let mut newer = Box::pin(fixture.send(&newer, newer_stanza));
+            for _ in 0..16 {
+                assert!(poll!(newer.as_mut()).is_pending());
+                yield_now().await;
+            }
+
+            resume.send(()).map_err(|()| "the message is gone")?;
+            let (older, newer) = join(older, newer).await;
+            older?;
+            newer?;
+            let ids = fixture.ids(BOB).await?;
+            assert_eq!(ids.len(), 2);
+            let mut seen = own_ids(tablet.take_queued(), BOB, carried_ids)?;
+            seen.dedup();
+            assert_eq!(seen, ids, "{names:?} {from} {newer_from} {priority:?}");
+            drop((first, second, phone, tablet));
+            fixture.finish().await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_resource_with_a_copy_never_gets_the_stored_message_again() -> TestResult {
+    run(async {
+        for names in [
+            &[ARCHIVE, CARBONS, HELD_OFFLINE][..],
+            &[ARCHIVE, CARBONS, HELD_OFFLINE, BLOCKING],
+        ] {
+            for phone_comes_online in [true, false] {
+                let fixture = Fixture::new(names)?;
+                let phone = fixture.session("bob@localhost/phone").await?;
+                // Sessions of two accounts can have the same ID, and only the recipient's copies count.
+                let mut index = 0;
+                let watch = loop {
+                    let full = format!("sender{index}@localhost/watch");
+                    let watch = fixture.session(&full).await?;
+                    if watch.session_id() == phone.session_id() {
+                        break watch;
+                    }
+                    index += 1;
+                };
+                watch.handle().tag(SessionTag::Carbons).await?;
+                fixture.accounts(&[watch.account().as_str(), BOB]).await?;
+                let from = format!("{}/desk", watch.account().as_str());
+                let desk = fixture.session(&from).await?;
+                let tablet = fixture.session("bob@localhost/tablet").await?;
+                tablet.handle().tag(SessionTag::Carbons).await?;
+                let origin = Origin::Session(&desk);
+                let (gate, reached, resume) = Gate::new();
+                *fixture.offline.gate.lock() = Some(gate);
+                let stanza = chat(&from, BOB, "").await?;
+                let message = Box::pin(fixture.send(&origin, stanza));
+                let Either::Right((Ok(()), message)) = select(message, reached).await else {
+                    return Err("the message was not stored offline".into());
+                };
+                let recipient = account(BOB)?;
+                let mut between = fixture.handle.order().ticket(vec![recipient.clone()]);
+                resume.send(()).map_err(|()| "the message is gone")?;
+                let turned = Box::pin(between.turn());
+                let Either::Right(((), message)) = select(message, turned).await else {
+                    return Err("the message did not wait for its second place".into());
+                };
+                let mut received = come_online(&tablet, 5).await?;
+                if phone_comes_online {
+                    come_online(&phone, 0).await?;
+                }
+                drop(between);
+                message.await?;
+
+                received.extend(tablet.take_queued());
+                let ids = fixture.ids(BOB).await?;
+                assert_eq!(own_ids(received, BOB, carried_ids)?, ids, "{names:?}");
+                let mut rerouted = phone.take_queued();
+                rerouted.retain(|entry| is_message(&entry.stanza));
+                assert_eq!(rerouted.len(), usize::from(phone_comes_online));
+                assert!(rerouted.iter().all(|entry| entry.release.is_some()));
+                let read = fixture.storage.begin_read().await?;
+                assert_eq!(read.offline_count(&recipient).await?, 1);
+                assert_eq!(watch.take_queued().len(), 1);
+                drop((desk, watch, phone, tablet));
+                fixture.finish().await?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_blocked_resource_gets_no_copy_of_an_archived_message_stored_offline() -> TestResult {
+    run(async {
+        let fixture = Fixture::new(&[ARCHIVE, CARBONS, OFFLINE, BLOCKING])?;
+        fixture.accounts(&[ALICE, BOB]).await?;
+        let mut arena = Arena::try_new(Default::default())?;
+        let blocked = Jid::parse_in("bob@localhost/tablet", &mut arena)?;
+        let rules = [RosterJid::from(blocked.resolve(&arena)?)];
+        let mut transaction = fixture.storage.begin_write().await?;
+        transaction
+            .change_blocklist(&account(ALICE)?, BlockChange::Block(&rules))
+            .await?;
+        transaction.commit().await?;
+        let alice = fixture.session("alice@localhost/desk").await?;
+        let tablet = fixture.session("bob@localhost/tablet").await?;
+        let watch = fixture.session("bob@localhost/watch").await?;
+        tablet.handle().tag(SessionTag::Carbons).await?;
+        watch.handle().tag(SessionTag::Carbons).await?;
+
+        let stanza = chat("alice@localhost/desk", BOB, "").await?;
+        fixture.send(&Origin::Session(&alice), stanza).await?;
+
+        let ids = fixture.ids(BOB).await?;
+        assert_eq!(ids.len(), 1);
+        assert_eq!(own_ids(watch.take_queued(), BOB, carried_ids)?, ids);
+        assert!(tablet.take_queued().is_empty());
+        drop((alice, tablet, watch));
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn only_an_archived_message_stored_offline_keeps_its_turn_until_its_copies_are_queued() -> TestResult
+{
     run(async {
         for (archived, from, role) in [
             (true, "alice@localhost/desk", MessageRole::Received),
@@ -434,6 +619,9 @@ fn only_an_archived_message_stored_offline_keeps_its_second_turn_until_its_copie
             let Either::Right((Ok(()), message)) = select(message, reached).await else {
                 return Err("the observer did not run".into());
             };
+            for _ in 0..16 {
+                yield_now().await;
+            }
             assert_eq!(fixture.is_held(BOB)?, archived, "{from} {role:?}");
             resume.send(()).map_err(|()| "the message is gone")?;
             message.await?;

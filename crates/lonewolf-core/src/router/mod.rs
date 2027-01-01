@@ -35,7 +35,7 @@ use prometheus_client::registry::Registry;
 
 use crate::component::registry::{ComponentRegistry, EnqueueError, NOT_CONNECTED_TEXT};
 use crate::component::service::ComponentService;
-use crate::delivery::{WorkGroup, WorkHandle};
+use crate::delivery::{CopiedSessions, WorkGroup, WorkHandle};
 use crate::hosts::Hosts;
 use crate::order::Order;
 use crate::stages::policy::{PresencePolicy, Selection};
@@ -1598,7 +1598,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         holders: &[SessionId],
         build: CopyFactory<'_, A>,
     ) -> Result<(), RouterError> {
-        self.copy_to_tagged_for(account, tag, holders, None, build)
+        self.copy_to_tagged_for(account, tag, holders, None, None, build)
             .await
     }
 
@@ -1608,6 +1608,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         tag: SessionTag,
         holders: &[SessionId],
         allowed: Option<&[SessionId]>,
+        copied: Option<&CopiedSessions>,
         build: CopyFactory<'_, A>,
     ) -> Result<(), RouterError> {
         if !self.hosts.is_local_host(account.domain()) {
@@ -1634,6 +1635,10 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         }
         for (stanza, target) in stanzas.iter().zip(targets) {
             validate_target(stanza, target)?;
+        }
+        if let Some(copied) = copied {
+            let sessions = sessions.iter().map(|(_, token)| SessionId::new(*token));
+            copied.lock().extend(sessions);
         }
         let copies = sessions
             .into_iter()

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::error::{BenchError, BenchResult, ErrorCode};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -15,7 +16,16 @@ pub struct MetricSnapshot {
     pub connections: Option<u64>,
     pub router_sessions: Option<u64>,
     pub dropped_logs: Option<u64>,
+    pub storage_commits: Option<HistogramTotals>,
+    pub storage_write_waits: Option<HistogramTotals>,
     pub invalid_samples: bool,
+}
+
+/// The totals of every store of the server together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct HistogramTotals {
+    pub count: u64,
+    pub sum_seconds: f64,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -114,6 +124,10 @@ pub fn parse_snapshot(body: &str) -> BenchResult<MetricSnapshot> {
                 | "lonewolf_c2s_connections"
                 | "lonewolf_router_sessions"
                 | "lonewolf_log_dropped_lines_total"
+                | "lonewolf_storage_commit_duration_seconds_count"
+                | "lonewolf_storage_commit_duration_seconds_sum"
+                | "lonewolf_storage_write_wait_duration_seconds_count"
+                | "lonewolf_storage_write_wait_duration_seconds_sum"
         ) {
             continue;
         }
@@ -122,6 +136,16 @@ pub fn parse_snapshot(body: &str) -> BenchResult<MetricSnapshot> {
         match name {
             "lonewolf_c2s_connections" => parser.connections(&labels, integer),
             "lonewolf_c2s_connections_rejected_total" => parser.rejections(&labels, integer),
+            "lonewolf_storage_commit_duration_seconds_count" => {
+                parser.commits.count(labels, integer)
+            }
+            "lonewolf_storage_commit_duration_seconds_sum" => parser.commits.sum(labels, number),
+            "lonewolf_storage_write_wait_duration_seconds_count" => {
+                parser.write_waits.count(labels, integer)
+            }
+            "lonewolf_storage_write_wait_duration_seconds_sum" => {
+                parser.write_waits.sum(labels, number)
+            }
             _ => parser.sample(name, labels, number, integer),
         }
     }
@@ -138,6 +162,58 @@ struct SnapshotParser<'a> {
     connection_listeners: BTreeSet<u64>,
     connection_total: u64,
     invalid_connections: bool,
+    commits: StoreHistogram,
+    write_waits: StoreHistogram,
+}
+
+#[derive(Default)]
+struct StoreHistogram {
+    counts: BTreeMap<String, u64>,
+    sums: BTreeMap<String, f64>,
+    invalid: bool,
+}
+
+impl StoreHistogram {
+    fn count(&mut self, labels: BTreeMap<String, String>, value: Option<u64>) {
+        self.invalid |= !insert_store(&mut self.counts, labels, value);
+    }
+
+    fn sum(&mut self, labels: BTreeMap<String, String>, value: Option<f64>) {
+        self.invalid |= !insert_store(&mut self.sums, labels, value);
+    }
+
+    /// `Ok(None)` means that the server does not have the histogram.
+    fn totals(&self) -> Result<Option<HistogramTotals>, InvalidHistogram> {
+        if self.invalid || !self.counts.keys().eq(self.sums.keys()) {
+            return Err(InvalidHistogram);
+        }
+        if self.counts.is_empty() {
+            return Ok(None);
+        }
+        let count = self
+            .counts
+            .values()
+            .try_fold(0u64, |total, count| total.checked_add(*count))
+            .ok_or(InvalidHistogram)?;
+        let sum_seconds = self.sums.values().sum::<f64>();
+        if !sum_seconds.is_finite() {
+            return Err(InvalidHistogram);
+        }
+        Ok(Some(HistogramTotals { count, sum_seconds }))
+    }
+}
+
+struct InvalidHistogram;
+
+fn insert_store<T>(
+    stores: &mut BTreeMap<String, T>,
+    mut labels: BTreeMap<String, String>,
+    value: Option<T>,
+) -> bool {
+    match (labels.remove("store"), value) {
+        (Some(store), Some(value)) if labels.is_empty() => stores.insert(store, value).is_none(),
+        _ => false,
+    }
 }
 
 impl<'a> SnapshotParser<'a> {
@@ -236,6 +312,15 @@ impl<'a> SnapshotParser<'a> {
             self.result.invalid_samples = true;
         } else if !self.connection_listeners.is_empty() {
             self.result.connections = Some(self.connection_total);
+        }
+        for (histogram, totals) in [
+            (&self.commits, &mut self.result.storage_commits),
+            (&self.write_waits, &mut self.result.storage_write_waits),
+        ] {
+            match histogram.totals() {
+                Ok(value) => *totals = value,
+                Err(InvalidHistogram) => self.result.invalid_samples = true,
+            }
         }
         for name in self.duplicate {
             match name {

@@ -115,6 +115,26 @@ fn a_message_without_room_for_an_id_arrives_and_the_stream_goes_on() -> TestResu
 }
 
 #[test]
+fn a_message_whose_addresses_take_much_memory_arrives_and_the_stream_goes_on() -> TestResult {
+    let limits = "[limits.s2s]\nmax_stanza_bytes = 4194304";
+    let server = SingleServer::start_bidirectional_with_extensions(limits, "'disco', 'mam'")?;
+    let mut peer = authenticated(&server)?;
+    server.suite.create_account("alice", PASSWORD)?;
+    let mut alice = server.suite.connect("alice", PASSWORD, "phone")?;
+    let head = "<message from='carol@b.test/desk' to='alice@a.test/phone' type='chat'";
+    let id = stamp(&format!("x@x/{}", "\u{958}".repeat(170)), "kept");
+    peer.send(&format!("{head} id='large'>{}</message>", id.repeat(6_500)))?;
+    peer.send(&format!("{head} id='next'>{HELLO}</message>"))?;
+    let large = alice.receive_with_max_bytes(4_194_304)?;
+    assert_eq!(large.attribute("id"), Some("large"));
+    assert_eq!(large.children.len(), 6_500);
+    let next = alice.receive()?;
+    assert_eq!(next.attribute("id"), Some("next"));
+    stanza_id(&next, "alice@a.test")?;
+    alice.close()
+}
+
+#[test]
 fn an_error_to_another_server_does_not_show_whether_the_recipient_exists() -> TestResult {
     let (ad, an, bd, bn) = ACCOUNTS;
     let mut pair = FederatedPair::start(ad, bd, options())?;

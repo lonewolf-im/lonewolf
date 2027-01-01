@@ -136,7 +136,7 @@ pub(crate) async fn archive_addressed<A: ChunkAllocator + Clone>(
             ArchiveDirection::Received,
         ),
     ];
-    let claims = own_ids(stage, &routed, &sides)?;
+    let claims = own_ids(stage, &routed, &sides).await?;
     let stripped = if claims.is_empty() {
         None
     } else {
@@ -315,7 +315,7 @@ async fn append<A: ChunkAllocator + Clone>(
 }
 
 /// The positions of the stanza IDs that name an archiving party, whose server alone may give them.
-fn own_ids<A: ChunkAllocator + Clone>(
+async fn own_ids<A: ChunkAllocator + Clone>(
     stage: &Stage<'_, A>,
     routed: &RoutedStanza<A>,
     sides: &[Option<Side<'_, A>>; 2],
@@ -329,6 +329,7 @@ fn own_ids<A: ChunkAllocator + Clone>(
     stanza_ids_by(&routed.resolve()?, &<[_; 2]>::from(accounts), || {
         Ok(arena_for(stage, routed)?)
     })
+    .await
     .map_err(|DeliveryError| StageFailure)
 }
 

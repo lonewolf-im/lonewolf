@@ -42,7 +42,7 @@ fn a_message_is_refused_when_memory_runs_out() -> TestResult {
     let source = from_stream(
         "jabber:client",
         &format!(
-            "<message from='juliet@capulet.example/balcony' to='romeo@montague.example' type='chat'><body>{body}</body><stanza-id xmlns='urn:xmpp:sid:0' id='i' by='Juliet@capulet.example'/></message>"
+            "<message from='juliet@capulet.example/balcony' to='romeo@montague.example' type='chat'><body>{body}</body></message>"
         ),
     );
     let owner = key(JULIET)?;
@@ -65,7 +65,7 @@ fn a_message_is_refused_when_memory_runs_out() -> TestResult {
         };
         match block_on(mam.prepare(request, &mut scratch)) {
             Ok(Some(_)) => {
-                assert!(refused > 3, "{refused}");
+                assert!(refused > 2, "{refused}");
                 return Ok(());
             }
             Ok(None) => return Err("delivered without an entry".into()),

@@ -50,7 +50,7 @@ fn a_message_from_another_server_is_stored_for_its_recipient() -> TestResult {
     let rig = Rig::new()?;
     rig.route(&from_stream(
             "jabber:server",
-            "<message from='romeo@montague.example/orchard' to='juliet@capulet.example'><body>Anon</body><stanza-id xmlns='urn:xmpp:sid:0' id='i' by='JULIET@capulet.example'/></message>",
+            "<message from='romeo@montague.example/orchard' to='juliet@capulet.example'><body>Anon</body></message>",
         ))?;
     let entries = rig.entries(JULIET)?;
     assert_eq!(entries.len(), 1);
@@ -97,31 +97,24 @@ fn a_message_to_oneself_has_one_entry_and_the_own_address_as_peer() -> TestResul
 }
 
 #[test]
-fn an_entry_loses_only_the_stanza_ids_of_its_owner() -> TestResult {
+fn an_entry_has_every_child_of_the_message() -> TestResult {
     let id = |by: &str| format!(r#"<stanza-id xmlns="urn:xmpp:sid:0" id="i" by="{by}"/>"#);
-    let own = id(JULIET);
-    let respelled = id("Juliet@CAPULET.example");
-    let recipient = id(NURSE);
-    let others = [
+    let sent = [
         r#"<origin-id xmlns="urn:xmpp:sid:0" id="o"/>"#.to_owned(),
         id("ball@rooms.example"),
         BODY.to_owned(),
         id("juliet@capulet.example/balcony"),
-        id("juliet@@"),
         r#"<stanza-id xmlns="urn:example:sid" by="juliet@capulet.example"/>"#.to_owned(),
         r#"<stanza-id xmlns="urn:xmpp:sid:0" id="i"/>"#.to_owned(),
     ]
     .concat();
     let rig = Rig::new()?;
     rig.send(&format!(
-            "<message from='juliet@capulet.example/balcony' to='nurse@capulet.example' type='chat'>{own}{recipient}{others}{respelled}{own}</message>"
+            "<message from='juliet@capulet.example/balcony' to='nurse@capulet.example' type='chat'>{sent}</message>"
         ))?;
-    for (owner, expected) in [
-        (JULIET, format!("{recipient}{others}")),
-        (NURSE, format!("{own}{others}{respelled}{own}")),
-    ] {
+    for owner in [JULIET, NURSE] {
         let entries = rig.entries(owner)?;
-        assert_eq!(children(&entries[0])?.concat(), expected, "{owner}");
+        assert_eq!(children(&entries[0])?.concat(), sent, "{owner}");
     }
     Ok(())
 }

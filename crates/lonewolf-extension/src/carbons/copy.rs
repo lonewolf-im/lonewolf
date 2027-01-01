@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use lonewolf_storage::account::AccountKey;
-use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator, GlobalChunkAllocator};
+use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{
     BuildError, Element, MessageType, RoutedStanza, Stanza, StanzaNamespace, StanzaType, forwarding,
@@ -22,12 +22,31 @@ pub struct Original<'a, A: ChunkAllocator> {
     pub archived: Option<ArchiveId>,
 }
 
-/// Builds one copy per full JID in `targets`, with one shared forwarded payload.
+/// The ascending positions of the stanza IDs that a copy for `owner` leaves out. A sent copy gets the owner's ID
+/// instead, and a local recipient's ID is only for the recipient.
+pub async fn left_out<A: ChunkAllocator>(
+    owner: &AccountKey,
+    original: &Original<'_, A>,
+    hosts: &dyn HostLookup,
+    arena: impl Fn() -> Result<Arena<A>, DeliveryError>,
+) -> Result<Vec<usize>, DeliveryError> {
+    if original.role == MessageRole::Received {
+        return Ok(Vec::new());
+    }
+    let view = original.stanza.resolve()?;
+    let recipient = view
+        .to()?
+        .filter(|to| hosts.is_local_host(to.domainpart()))
+        .map_or(owner.as_str(), |to| to.bare().as_str());
+    stanza_ids_by(&view, &[owner.as_str(), recipient], arena).await
+}
+
+/// Builds one copy per full JID in `targets`, with one shared forwarded payload without the children at `left_out`.
 /// Returns no copies when the result would exceed the stanza tree limits.
 pub fn build<A: ChunkAllocator>(
     owner: &AccountKey,
     original: Original<'_, A>,
-    hosts: &dyn HostLookup,
+    left_out: &[usize],
     targets: &[&str],
     mut arena: Arena<A>,
 ) -> Result<Vec<RoutedStanza<A>>, DeliveryError> {
@@ -42,20 +61,6 @@ pub fn build<A: ChunkAllocator>(
     if original.stanza.wipes_on_release() {
         arena.wipe_on_release();
     }
-    let replaced = match original.role {
-        MessageRole::Received => Vec::new(),
-        MessageRole::Sent => {
-            let recipient = view
-                .to()?
-                .filter(|to| hosts.is_local_host(to.domainpart()))
-                .map_or(owner.as_str(), |to| to.bare().as_str());
-            stanza_ids_by(&view, &[owner.as_str(), recipient], || {
-                Ok(Arena::<GlobalChunkAllocator>::try_new(
-                    ArenaConfig::default(),
-                )?)
-            })?
-        }
-    };
     let stanzas = (|| -> Result<Vec<Stanza>, BuildError> {
         let inner = match original.role {
             MessageRole::Received => view.to_element_in(&mut arena)?,
@@ -73,7 +78,7 @@ pub fn build<A: ChunkAllocator>(
                 } else {
                     None
                 };
-                let mut kept = Skip::new(&replaced);
+                let mut kept = Skip::new(left_out);
                 let mut builder =
                     view.to_element_builder_in_filtered(&mut arena, |_| Ok(kept.keeps_next()))?;
                 if let Some(id) = archive_id {

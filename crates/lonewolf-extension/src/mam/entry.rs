@@ -5,12 +5,12 @@ use std::num::NonZeroUsize;
 use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::stanza::{MessageType, StanzaRef};
 
-use crate::archive::{ArchiveDirection, ArchiveRequest, stanza_ids_by};
+use crate::archive::{ArchiveDirection, ArchiveRequest};
 use crate::delivery::DeliveryError;
 use crate::record::{field, field_len};
 #[cfg(test)]
 use crate::record::{framed, utf8};
-use crate::retained::{RetainError, Skip, pause, retain};
+use crate::retained::{RetainError, pause, retain};
 
 pub(crate) const MAX_PAYLOAD_BYTES: NonZeroUsize = NonZeroUsize::new(1_048_576).unwrap();
 
@@ -129,21 +129,19 @@ fn payload_limit<R: ArenaRead>(message: &StanzaRef<'_, R>) -> Result<NonZeroUsiz
         .min(MAX_PAYLOAD_BYTES))
 }
 
-/// The message's children as a retained document, less every stanza ID that names the archive's owner.
+/// The message's children as a retained document.
 pub(super) async fn payload<A: ChunkAllocator + Clone>(
     request: &ArchiveRequest<'_, A>,
     scratch: &mut Arena<A>,
 ) -> Result<String, RetainError> {
     let stanza = request.stanza;
-    let arena = || Arena::try_new_in(ArenaConfig::default(), stanza.allocator().clone());
     let view = stanza.resolve().map_err(DeliveryError::from)?;
     let limit = payload_limit(&view)?;
     pause(limit.get()).await;
-    let claims = stanza_ids_by(&view, &[request.owner.as_str()], || Ok(arena()?))?;
-    let mut skip = Skip::new(&claims);
-    let mut build = arena().map_err(DeliveryError::from)?;
+    let mut build = Arena::try_new_in(ArenaConfig::default(), stanza.allocator().clone())
+        .map_err(DeliveryError::from)?;
     if stanza.wipes_on_release() {
         build.wipe_on_release();
     }
-    retain(&view, |_, _| skip.keeps_next(), limit, &mut build, scratch).await
+    retain(&view, |_, _| true, limit, &mut build, scratch).await
 }

@@ -686,6 +686,7 @@ fn stamping_adds_the_received_id_and_removes_spoofed_ones() -> TestResult {
             stanza_id("BoB@LOCALHOST", "forged"),
             stanza_id("bob@localhost/phone", "resource"),
             stanza_id("bob@@", "invalid"),
+            stanza_id("bob@localhost/", "invalid"),
             stanza_id("\u{ff22}ob@localhost.", "forged"),
         ]
         .concat();
@@ -703,7 +704,6 @@ fn stamping_adds_the_received_id_and_removes_spoofed_ones() -> TestResult {
                 [
                     ("room@muc.test".into(), "kept".into()),
                     ("bob@localhost/phone".into(), "resource".into()),
-                    ("bob@@".into(), "invalid".into()),
                     (BOB.into(), id.to_string()),
                 ]
             );

@@ -11,7 +11,8 @@ use lonewolf_extension::delivery::HandlerError;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::archive::{ArchiveAppend, ArchiveError, ArchiveGuard, NewArchiveEntry};
 use lonewolf_storage::{Storage, StorageError, StorageErrorKind};
-use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, ChunkAllocator};
+use lonewolf_xmpp::jid::{Jid, JidError};
 use lonewolf_xmpp::stanza::{
     Element, ElementRef, MessageType, StanzaErrorCondition, StanzaErrorText, StanzaType,
 };
@@ -271,6 +272,36 @@ async fn append<A: ChunkAllocator + Clone>(
     Ok(ids)
 }
 
+/// Whether a stanza ID names the recipient, in any spelling that normalizes to its bare JID.
+fn names_recipient<A: ChunkAllocator + Clone, R: ArenaRead>(
+    child: &ElementRef<'_, R>,
+    recipient: &AccountKey,
+    scratch: &mut Option<Arena<A>>,
+    allocator: &A,
+) -> Result<bool, StageFailure> {
+    if child.name() != "stanza-id" || child.namespace() != STANZA_ID_NAMESPACE {
+        return Ok(false);
+    }
+    let Some(by) = child.attribute("by", "")? else {
+        return Ok(false);
+    };
+    if by == recipient.as_str() {
+        return Ok(true);
+    }
+    let scratch = match scratch {
+        Some(scratch) => scratch,
+        None => scratch.insert(Arena::try_new_in(
+            ArenaConfig::default(),
+            allocator.clone(),
+        )?),
+    };
+    match Jid::parse_in(by, scratch) {
+        Ok(jid) => Ok(jid.resolve(scratch)?.as_str() == recipient.as_str()),
+        Err(JidError::AllocationFailed(_)) => Err(StageFailure),
+        Err(_) => Ok(false),
+    }
+}
+
 /// Replaces every stanza ID that names the recipient with the server's own, or with none.
 fn stamp<A: ChunkAllocator + Clone>(
     stage: &Stage<'_, A>,
@@ -278,22 +309,15 @@ fn stamp<A: ChunkAllocator + Clone>(
     recipient: &AccountKey,
     id: Option<ArchiveId>,
 ) -> Result<RoutedStanza<A>, StageFailure> {
-    let forged = |child: &ElementRef<'_, _>| {
-        Ok::<_, lonewolf_util::arena::HandleError>(
-            child.name() == "stanza-id"
-                && child.namespace() == STANZA_ID_NAMESPACE
-                && child.attribute("by", "")? == Some(recipient.as_str()),
-        )
-    };
     let view = routed.resolve()?;
-    let mut has_forged = false;
-    for child in view.children()? {
-        if forged(&child?)? {
-            has_forged = true;
-            break;
+    let mut forged = Vec::new();
+    let mut scratch = None;
+    for (position, child) in view.children()?.enumerate() {
+        if names_recipient(&child?, recipient, &mut scratch, stage.allocator)? {
+            forged.push(position);
         }
     }
-    if !has_forged && id.is_none() {
+    if forged.is_empty() && id.is_none() {
         return Ok(routed);
     }
     let mut arena = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
@@ -313,7 +337,12 @@ fn stamp<A: ChunkAllocator + Clone>(
             )
         })
         .transpose()?;
-    let mut builder = view.to_builder_in_filtered(&mut arena, |child| Ok(!forged(child)?))?;
+    let mut forged = forged.into_iter().peekable();
+    let mut position = 0..;
+    let mut builder = view.to_builder_in_filtered(&mut arena, |_| {
+        let position = position.next();
+        Ok(forged.next_if(|forged| Some(*forged) == position).is_none())
+    })?;
     if let Some(own) = own {
         builder = builder.child(own)?;
     }

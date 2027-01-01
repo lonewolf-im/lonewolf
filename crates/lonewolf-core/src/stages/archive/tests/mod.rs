@@ -675,7 +675,15 @@ fn stamping_adds_the_received_id_and_removes_spoofed_ones() -> TestResult {
             local: "localhost",
             remote: "remote.test",
         };
-        let children = [stanza_id(BOB, "forged"), stanza_id("room@muc.test", "kept")].concat();
+        let children = [
+            stanza_id(BOB, "forged"),
+            stanza_id("room@muc.test", "kept"),
+            stanza_id("BoB@LOCALHOST", "forged"),
+            stanza_id("bob@localhost/phone", "resource"),
+            stanza_id("bob@@", "invalid"),
+            stanza_id("\u{ff22}ob@localhost.", "forged"),
+        ]
+        .concat();
         for wipe in [false, true] {
             let stanza = chat("carol@remote.test/desk", "bob@localhost/phone", &children).await?;
             if wipe {
@@ -689,6 +697,8 @@ fn stamping_adds_the_received_id_and_removes_spoofed_ones() -> TestResult {
                 stanza_ids(&delivered[0].stanza)?,
                 [
                     ("room@muc.test".into(), "kept".into()),
+                    ("bob@localhost/phone".into(), "resource".into()),
+                    ("bob@@".into(), "invalid".into()),
                     (BOB.into(), id.to_string()),
                 ]
             );
@@ -718,7 +728,8 @@ fn messages_without_an_entry_lose_spoofed_ids_and_get_none() -> TestResult {
             if exists {
                 fixture.accounts(&[BOB]).await?;
             }
-            let children = [stanza_id(BOB, "forged"), stanza_id("room@muc.test", "kept")].concat();
+            let forged = stanza_id(if exists { "BOB@localhost" } else { BOB }, "forged");
+            let children = [forged, stanza_id("room@muc.test", "kept")].concat();
             let stanza = chat("alice@localhost/desk", BOB, &children).await?;
             let work = fixture.work.handle();
             let stage = Stage {

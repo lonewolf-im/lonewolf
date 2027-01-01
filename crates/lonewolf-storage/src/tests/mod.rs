@@ -133,7 +133,7 @@ pub(crate) fn decoy_salt(decoy: &ScramDecoy) -> TestResult<[u8; 16]> {
     }
 }
 
-pub(crate) fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+pub(crate) fn poll<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
 }
 

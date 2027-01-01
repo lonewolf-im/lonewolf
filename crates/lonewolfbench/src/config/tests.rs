@@ -265,6 +265,7 @@ fn operator_examples_parse_without_accessing_remote_endpoints() -> BenchResult<(
     for name in [
         "idle",
         "messages",
+        "messages-mam",
         "churn",
         "rooms",
         "rooms-large",

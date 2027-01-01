@@ -1614,6 +1614,7 @@ name = "lonewolf-storage"
 version = "0.4.5"
 dependencies = [
  "async-lock",
+ "futures-channel",
  "futures-executor",
  "getrandom 0.4.4",
  "lonewolf-auth",

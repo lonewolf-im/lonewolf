@@ -31,7 +31,7 @@ pub trait Storage: Clone + Send + Sync + 'static {
     /// Stores the entries in one transaction and returns after its commit, with one outcome per entry.
     ///
     /// On an error, no entry of the call is stored, but [`crate::StorageErrorKind::CommitUnknown`] means that all of
-    /// them may have landed. The commit can be shared with other callers.
+    /// them may have landed. The commit can be shared with other callers, so poll the future until it ends or drop it.
     fn append_archive(
         &self,
         entries: Vec<NewArchiveEntry>,
@@ -60,7 +60,7 @@ pub trait CommitObserver: Send + 'static {
     fn after_commit(&mut self, committed: bool);
 }
 
-struct NoObserver;
+pub(crate) struct NoObserver;
 
 impl CommitObserver for NoObserver {
     fn before_commit(&mut self) {}

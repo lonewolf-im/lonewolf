@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::{Pin, pin};
+use std::sync::mpsc;
+use std::task::Poll;
+use std::thread;
+use std::time::Instant;
 
 use ::redb::backends::InMemoryBackend;
 use ::redb::{
@@ -10,6 +16,7 @@ use ::redb::{
 };
 use futures_executor::block_on;
 use prometheus_client::encoding::text::encode;
+use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
 use uuid::{Uuid, Variant};
 
@@ -21,10 +28,11 @@ use super::{
     NewArchiveEntry, StoredArchiveEntry,
 };
 use crate::account::{AccountError, AccountWrites};
-use crate::metrics::StoreMetrics;
+use crate::metrics::{StoreMetrics, StoreOperation};
 use crate::muc::MucRoomWrites;
-use crate::tests::{TestResult, key, new_account, write};
-use crate::{RedbBackend, RedbStorage, Storage, WriteTransaction};
+use crate::redb::tests::{failing_storage, observed_storage};
+use crate::tests::{TIMEOUT, TestResult, key, new_account, poll, write};
+use crate::{RedbBackend, RedbStorage, Storage, StorageErrorKind, WriteTransaction};
 
 const ARCHIVE: &str = "a@x";
 const NEIGHBOUR: &str = "a@x.example";
@@ -56,17 +64,24 @@ trait Backend: Storage + AsRef<Database> {
     fn store_metrics(&self) -> &StoreMetrics;
 
     fn commits(&self) -> TestResult<u64> {
-        let mut registry = Registry::default();
-        let histogram = self.store_metrics().commit_duration().clone();
-        registry.register("commits", "Commits.", histogram);
-        let mut output = String::new();
-        encode(&mut output, &registry)?;
-        let count = output
-            .lines()
-            .find_map(|line| line.strip_prefix("commits_count "))
-            .ok_or("missing count")?;
-        Ok(count.parse()?)
+        observations(self.store_metrics().commit_duration())
     }
+
+    fn write_waits(&self) -> TestResult<u64> {
+        observations(self.store_metrics().write_wait_duration())
+    }
+}
+
+fn observations(histogram: &Histogram) -> TestResult<u64> {
+    let mut registry = Registry::default();
+    registry.register("duration", "Duration.", histogram.clone());
+    let mut output = String::new();
+    encode(&mut output, &registry)?;
+    let count = output
+        .lines()
+        .find_map(|line| line.strip_prefix("duration_count "))
+        .ok_or("missing count")?;
+    Ok(count.parse()?)
 }
 
 impl Backend for RedbBackend {
@@ -315,6 +330,20 @@ on_each_backend!(
     append_archive_stores_the_other_entries_when_one_is_refused,
     append_archive_stores_nothing_when_one_entry_fails,
     append_archive_does_not_commit_when_no_entry_is_stored,
+    overlapping_appends_share_one_commit,
+    one_commit_stores_at_most_256_appends,
+    one_commit_stores_about_a_mebibyte,
+    an_append_with_an_invalid_name_fails_alone,
+    an_append_to_a_damaged_archive_fails_alone,
+    the_guard_and_the_limit_hold_for_each_append_of_a_batch,
+    an_append_sees_an_account_deleted_while_it_waited,
+    one_commit_shrinks_archives_far_over_their_limit_by_about_a_mebibyte,
+    a_dropped_append_that_waits_stores_nothing,
+    a_dropped_leader_hands_the_batch_to_the_next_append,
+    an_append_dropped_after_its_commit_stays_stored,
+    a_batch_that_removes_much_is_split,
+    one_append_can_remove_more_than_a_batch,
+    a_damaged_archive_fails_only_its_own_append_of_a_split_batch,
     invalid_names_are_refused_by_every_operation,
     invalid_peers_are_refused,
     the_longest_names_are_stored,
@@ -1301,5 +1330,678 @@ fn a_database_without_archives_gains_empty_tables_that_survive_reopening() -> Te
     let second = block_on(append_all(&storage, ARCHIVE, &["2"]))?[0];
     assert_eq!(second.position(), first.position() + 1);
     assert_eq!(block_on(all_payloads(&storage, ARCHIVE))?, ["1", "2"]);
+    Ok(())
+}
+
+type Append<'a> = Pin<Box<dyn Future<Output = Result<Vec<ArchiveAppend>, ArchiveError>> + 'a>>;
+
+fn message(payload: &str) -> TestResult<Vec<NewArchiveEntry>> {
+    Ok(vec![entry(ARCHIVE, payload)?, entry(NEIGHBOUR, payload)?])
+}
+
+/// Starts an append that cannot finish yet.
+fn waiting(storage: &impl Storage, entries: Vec<NewArchiveEntry>) -> Append<'_> {
+    let mut append: Append<'_> = Box::pin(storage.append_archive(entries));
+    assert!(poll(append.as_mut()).is_pending());
+    append
+}
+
+async fn overlapping_appends_share_one_commit(storage: impl Backend) -> TestResult {
+    let writer = storage.begin_write().await?;
+    let (commits, write_waits) = (storage.commits()?, storage.write_waits()?);
+    let appends = (0..10)
+        .map(|index| Ok(waiting(&storage, message(&index.to_string())?)))
+        .collect::<TestResult<Vec<_>>>()?;
+    drop(writer);
+    let mut outcomes = Vec::new();
+    for append in appends {
+        outcomes.push(append.await?);
+    }
+    assert_eq!(storage.commits()?, commits + 1);
+    assert_eq!(storage.write_waits()?, write_waits + 1);
+
+    let reader = storage.begin_read().await?;
+    for (index, outcomes) in outcomes.into_iter().enumerate() {
+        assert_eq!(outcomes.len(), 2);
+        for (archive, outcome) in [ARCHIVE, NEIGHBOUR].into_iter().zip(outcomes) {
+            let id = stored_id(outcome)?;
+            assert_eq!(id.position(), RECEIVED_POSITION + index as u64);
+            let stored = reader.archive_entry(archive, id).await?;
+            let stored = stored.ok_or("missing entry")?;
+            assert_eq!(&*stored.payload, index.to_string().as_bytes());
+        }
+    }
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn one_commit_stores_at_most_256_appends(storage: impl Backend) -> TestResult {
+    let writer = storage.begin_write().await?;
+    let commits = storage.commits()?;
+    let mut appends = Vec::new();
+    for _ in 0..257 {
+        appends.push(waiting(&storage, vec![entry(ARCHIVE, "1")?]));
+    }
+    drop(writer);
+    let last = appends.pop().ok_or("missing append")?;
+    for append in appends {
+        stored_id(append.await?[0])?;
+    }
+    assert_eq!(storage.commits()?, commits + 1);
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?.len(), 256);
+    stored_id(last.await?[0])?;
+    assert_eq!(storage.commits()?, commits + 2);
+    Ok(())
+}
+
+async fn one_commit_stores_about_a_mebibyte(storage: impl Backend) -> TestResult {
+    let half = "h".repeat(600_000);
+    let whole = "w".repeat(1_100_000);
+    let writer = storage.begin_write().await?;
+    let commits = storage.commits()?;
+    let mut appends = Vec::new();
+    for payload in [&half, &half, "small", &whole, "small"] {
+        appends.push(waiting(&storage, vec![entry(ARCHIVE, payload)?]));
+    }
+    drop(writer);
+    let mut seen = Vec::new();
+    for append in appends {
+        stored_id(append.await?[0])?;
+        seen.push(storage.commits()? - commits);
+    }
+    assert_eq!(seen, [1, 2, 2, 3, 4]);
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn an_append_with_an_invalid_name_fails_alone(storage: impl Backend) -> TestResult {
+    let writer = storage.begin_write().await?;
+    let commits = storage.commits()?;
+    let first = waiting(&storage, message("first")?);
+    let unnamed = NewArchiveEntry {
+        archive: "".into(),
+        ..entry(ARCHIVE, "unnamed")?
+    };
+    let mut refused = pin!(storage.append_archive(vec![entry(ARCHIVE, "sent")?, unnamed]));
+    assert!(matches!(
+        poll(refused.as_mut()),
+        Poll::Ready(Err(ArchiveError::InvalidName))
+    ));
+    let last = waiting(&storage, message("last")?);
+    drop(writer);
+    first.await?;
+    last.await?;
+    assert_eq!(storage.commits()?, commits + 1);
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["first", "last"]);
+    assert_eq!(all_payloads(&storage, NEIGHBOUR).await?, ["first", "last"]);
+    Ok(())
+}
+
+async fn an_append_to_a_damaged_archive_fails_alone(storage: impl Backend) -> TestResult {
+    const DAMAGED: &str = "damaged";
+    let raw = storage.as_ref().begin_write()?;
+    raw.open_table(USAGE)?
+        .insert(DAMAGED, ((None, ARCHIVE), 0, 0, u64::MAX))?;
+    raw.commit()?;
+    for failing in 0..3 {
+        let writer = storage.begin_write().await?;
+        let mut appends = Vec::new();
+        for index in 0..3 {
+            let mut entries = message("kept")?;
+            if index == failing {
+                entries.push(NewArchiveEntry {
+                    archive: DAMAGED.into(),
+                    ..entry(ARCHIVE, "lost")?
+                });
+            }
+            appends.push(waiting(&storage, entries));
+        }
+        drop(writer);
+        let before = all_payloads(&storage, ARCHIVE).await?.len();
+        for (index, append) in appends.into_iter().enumerate() {
+            match append.await {
+                Ok(outcomes) => {
+                    assert_ne!(index, failing);
+                    stored_id(outcomes[0])?;
+                    stored_id(outcomes[1])?;
+                }
+                Err(ArchiveError::Storage(error)) => {
+                    assert_eq!(index, failing);
+                    assert_eq!(error.kind(), StorageErrorKind::CorruptData);
+                }
+                Err(ArchiveError::InvalidName) => return Err("wrong error".into()),
+            }
+        }
+        for archive in [ARCHIVE, NEIGHBOUR] {
+            assert_eq!(all_payloads(&storage, archive).await?.len(), before + 2);
+        }
+    }
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn the_guard_and_the_limit_hold_for_each_append_of_a_batch(
+    storage: impl Backend,
+) -> TestResult {
+    let limited = |payload| {
+        let entry = entry(ARCHIVE, payload)?;
+        TestResult::Ok(NewArchiveEntry {
+            max_bytes: bytes(size(&entry)),
+            ..entry
+        })
+    };
+    let writer = storage.begin_write().await?;
+    let commits = storage.commits()?;
+    let first = waiting(&storage, vec![limited("1")?]);
+    let missing = waiting(&storage, vec![entry("missing@x", "lost")?]);
+    let second = waiting(&storage, vec![limited("2")?]);
+    drop(writer);
+    let (first, missing, second) = (first.await?, missing.await?, second.await?);
+    assert_eq!(storage.commits()?, commits + 1);
+    assert!(matches!(
+        first[..],
+        [ArchiveAppend::Stored { evicted: 0, .. }]
+    ));
+    assert_eq!(missing, [ArchiveAppend::GuardMissing]);
+    assert!(matches!(
+        second[..],
+        [ArchiveAppend::Stored { evicted: 1, .. }]
+    ));
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["2"]);
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn an_append_sees_an_account_deleted_while_it_waited(storage: impl Backend) -> TestResult {
+    let mut writer = storage.begin_write().await?;
+    let append = waiting(&storage, message("late")?);
+    writer.delete_account(&key(ARCHIVE)?).await?;
+    writer.commit().await?;
+    let outcomes = append.await?;
+    assert_eq!(outcomes[0], ArchiveAppend::GuardMissing);
+    stored_id(outcomes[1])?;
+    assert!(all_payloads(&storage, ARCHIVE).await?.is_empty());
+    Ok(())
+}
+
+async fn one_commit_shrinks_archives_far_over_their_limit_by_about_a_mebibyte(
+    storage: impl Backend,
+) -> TestResult {
+    let large = "l".repeat(100_000);
+    for archive in [ARCHIVE, NEIGHBOUR] {
+        append_all(&storage, archive, &[&*large; 30]).await?;
+    }
+    let writer = storage.begin_write().await?;
+    let mut appends = Vec::new();
+    for archive in [ARCHIVE, NEIGHBOUR] {
+        let lowered = NewArchiveEntry {
+            max_bytes: bytes(200_000),
+            ..entry(archive, "new")?
+        };
+        appends.push(waiting(&storage, vec![lowered]));
+    }
+    drop(writer);
+    let mut evicted = Vec::new();
+    for append in appends {
+        match append.await?[..] {
+            [ArchiveAppend::Stored { evicted: count, .. }] => evicted.push(count),
+            _ => return Err("entry not stored".into()),
+        }
+    }
+    assert_eq!(evicted, [11, 1]);
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn a_dropped_append_that_waits_stores_nothing(storage: impl Backend) -> TestResult {
+    let writer = storage.begin_write().await?;
+    let first = waiting(&storage, message("first")?);
+    let dropped = waiting(&storage, message("dropped")?);
+    let last = waiting(&storage, message("last")?);
+    drop(dropped);
+    drop(writer);
+    first.await?;
+    last.await?;
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["first", "last"]);
+    assert_eq!(all_payloads(&storage, NEIGHBOUR).await?, ["first", "last"]);
+    Ok(())
+}
+
+async fn a_dropped_leader_hands_the_batch_to_the_next_append(storage: impl Backend) -> TestResult {
+    let writer = storage.begin_write().await?;
+    let commits = storage.commits()?;
+    let leader = waiting(&storage, message("leader")?);
+    let next = waiting(&storage, message("next")?);
+    let mut last = waiting(&storage, message("last")?);
+    drop(leader);
+    drop(next);
+    assert!(poll(last.as_mut()).is_pending());
+    drop(writer);
+    last.await?;
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["last"]);
+    assert_eq!(storage.commits()?, commits + 1);
+    Ok(())
+}
+
+async fn an_append_dropped_after_its_commit_stays_stored(storage: impl Backend) -> TestResult {
+    let writer = storage.begin_write().await?;
+    let leader = waiting(&storage, message("leader")?);
+    let follower = waiting(&storage, message("follower")?);
+    drop(writer);
+    leader.await?;
+    drop(follower);
+    storage.append_archive(message("next")?).await?;
+    assert_eq!(
+        all_payloads(&storage, ARCHIVE).await?,
+        ["leader", "follower", "next"]
+    );
+    Ok(())
+}
+
+/// Returns appends that each remove an entry of 1.4 MB, so one commit stores three of them.
+async fn replacements(storage: &impl Storage, count: usize) -> TestResult<Vec<Append<'_>>> {
+    let large = "l".repeat(1_400_000);
+    let mut messages = Vec::new();
+    for index in 0..count {
+        let archive = format!("large{index}");
+        let replaced = NewArchiveEntry {
+            archive: archive.as_str().into(),
+            ..entry(ARCHIVE, &large)?
+        };
+        let max_bytes = bytes(size(&replaced));
+        storage.append_archive(vec![replaced]).await?;
+        let index = index.to_string();
+        let replacing = NewArchiveEntry {
+            archive: archive.into(),
+            max_bytes,
+            ..entry(ARCHIVE, &index)?
+        };
+        messages.push(vec![replacing, entry(ARCHIVE, &index)?]);
+    }
+    let writer = storage.begin_write().await?;
+    let appends = messages
+        .into_iter()
+        .map(|message| waiting(storage, message))
+        .collect();
+    drop(writer);
+    Ok(appends)
+}
+
+fn assert_replaced(outcomes: &[ArchiveAppend]) {
+    assert!(matches!(
+        outcomes,
+        [
+            ArchiveAppend::Stored { evicted: 1, .. },
+            ArchiveAppend::Stored { evicted: 0, .. }
+        ]
+    ));
+}
+
+async fn a_batch_that_removes_much_is_split(storage: impl Backend) -> TestResult {
+    let appends = replacements(&storage, 7).await?;
+    let commits = storage.commits()?;
+    let mut seen = Vec::new();
+    let mut positions = Vec::new();
+    for append in appends {
+        let outcomes = append.await?;
+        assert_replaced(&outcomes);
+        seen.push(storage.commits()? - commits);
+        positions.push(stored_id(outcomes[1])?.position() - RECEIVED_POSITION);
+    }
+    assert_eq!(seen, [1, 1, 1, 2, 2, 2, 3]);
+    assert_eq!(positions, [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        all_payloads(&storage, ARCHIVE).await?,
+        ["0", "1", "2", "3", "4", "5", "6"]
+    );
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn one_append_can_remove_more_than_a_batch(storage: impl Backend) -> TestResult {
+    let large = "l".repeat(1_400_000);
+    let mut entries = Vec::new();
+    for index in 0..4 {
+        let archive = format!("large{index}");
+        let replaced = NewArchiveEntry {
+            archive: archive.as_str().into(),
+            ..entry(ARCHIVE, &large)?
+        };
+        entries.push(NewArchiveEntry {
+            archive: archive.into(),
+            max_bytes: bytes(size(&replaced)),
+            ..entry(ARCHIVE, "new")?
+        });
+        storage.append_archive(vec![replaced]).await?;
+    }
+    let writer = storage.begin_write().await?;
+    let commits = storage.commits()?;
+    let first = waiting(&storage, entries);
+    let second = waiting(&storage, message("next")?);
+    drop(writer);
+    for outcome in first.await? {
+        assert!(matches!(outcome, ArchiveAppend::Stored { evicted: 1, .. }));
+    }
+    assert_eq!(storage.commits()?, commits + 1);
+    second.await?;
+    assert_eq!(storage.commits()?, commits + 2);
+    Ok(())
+}
+
+async fn a_damaged_archive_fails_only_its_own_append_of_a_split_batch(
+    storage: impl Backend,
+) -> TestResult {
+    let appends = replacements(&storage, 5).await?;
+    let commits = storage.commits()?;
+    let raw = storage.as_ref().begin_write()?;
+    raw.open_table(USAGE)?
+        .insert("large1", ((None, ARCHIVE), 0, 0, u64::MAX))?;
+    raw.commit()?;
+    let mut seen = Vec::new();
+    for (index, append) in appends.into_iter().enumerate() {
+        match append.await {
+            Ok(outcomes) => assert_replaced(&outcomes),
+            Err(_) => assert_eq!(index, 1),
+        }
+        seen.push(storage.commits()? - commits);
+    }
+    assert_eq!(seen, [1, 1, 1, 1, 2]);
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["0", "2", "3", "4"]);
+    Ok(())
+}
+
+#[test]
+fn a_waiting_write_gets_its_turn_between_the_parts_of_a_split_batch() -> TestResult {
+    let (storage, backend) = observed_storage()?;
+    block_on(seed(&storage))?;
+    let mut appends = block_on(replacements(&storage, 5))?;
+    let commits = storage.commits()?;
+    let mut write = Box::pin(storage.begin_write());
+    let (committing, release) = backend.block_next_sync();
+    assert!(poll(appends[0].as_mut()).is_pending());
+    assert!(poll(write.as_mut()).is_pending());
+    committing.recv_timeout(TIMEOUT)?;
+    let mut left = appends.split_off(3);
+    assert!(poll(left[0].as_mut()).is_pending());
+    release.send(())?;
+    for append in appends {
+        assert_replaced(&block_on(append)?);
+    }
+    assert!(poll(left[0].as_mut()).is_pending());
+    let writer = block_on(write)?;
+    assert_eq!(storage.commits()?, commits + 1);
+    drop(writer);
+    for append in left {
+        assert_replaced(&block_on(append)?);
+    }
+    assert_eq!(storage.commits()?, commits + 2);
+    Ok(())
+}
+
+#[test]
+fn callers_dropped_after_a_split_leave_no_append_waiting() -> TestResult {
+    let (storage, backend) = observed_storage()?;
+    block_on(seed(&storage))?;
+    let mut appends = block_on(replacements(&storage, 5))?;
+    let (committing, release) = backend.block_next_sync();
+    assert!(poll(appends[0].as_mut()).is_pending());
+    committing.recv_timeout(TIMEOUT)?;
+    let last = appends.pop().ok_or("missing append")?;
+    drop(appends);
+    release.send(())?;
+    assert_replaced(&block_on(last)?);
+    assert_eq!(
+        block_on(all_payloads(&storage, ARCHIVE))?,
+        ["0", "1", "2", "4"]
+    );
+    block_on(assert_usage_matches_rows(&storage))
+}
+
+#[test]
+fn a_failed_commit_of_a_split_batch_leaves_no_append_waiting() -> TestResult {
+    for panics in [false, true] {
+        let (storage, backend) = failing_storage()?;
+        block_on(seed(&storage))?;
+        let mut appends = block_on(replacements(&storage, 5))?;
+        let left = appends.split_off(3);
+        let mut appends = appends.into_iter();
+        let leader = appends.next().ok_or("missing append")?;
+        if panics {
+            backend.panic_in_next_sync();
+        } else {
+            backend.fail_next_sync();
+        }
+        let leader = catch_unwind(AssertUnwindSafe(|| block_on(leader)));
+        assert_eq!(leader.is_err(), panics);
+        for append in appends {
+            let Err(ArchiveError::Storage(error)) = block_on(append) else {
+                return Err("append did not fail".into());
+            };
+            assert_eq!(error.kind(), StorageErrorKind::CommitUnknown);
+        }
+        for append in left {
+            let _ = block_on(append);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_leader_dropped_before_its_batch_starts_hands_it_to_the_next_append() -> TestResult {
+    let (storage, backend) = observed_storage()?;
+    block_on(seed(&storage))?;
+    let (committing, release) = backend.block_next_sync();
+    let mut write = Box::pin(block_on(storage.begin_write())?.commit());
+    assert!(poll(write.as_mut()).is_pending());
+    committing.recv_timeout(TIMEOUT)?;
+    drop(write);
+
+    let leader = waiting(&storage, message("leader")?);
+    let next = waiting(&storage, message("next")?);
+    drop(leader);
+    release.send(())?;
+    block_on(next)?;
+    assert_eq!(block_on(all_payloads(&storage, ARCHIVE))?, ["next"]);
+    Ok(())
+}
+
+#[test]
+fn a_lone_append_starts_its_commit_at_once() -> TestResult {
+    let (storage, backend) = observed_storage()?;
+    block_on(seed(&storage))?;
+    let commits = storage.commits()?;
+    let (committing, release) = backend.block_next_sync();
+    let append = waiting(&storage, message("alone")?);
+    committing.recv_timeout(TIMEOUT)?;
+    release.send(())?;
+    block_on(append)?;
+    assert_eq!(storage.commits()?, commits + 1);
+    Ok(())
+}
+
+#[test]
+fn a_waiting_write_gets_its_turn_after_one_batch() -> TestResult {
+    let (storage, backend) = observed_storage()?;
+    block_on(seed(&storage))?;
+    // Growing the file syncs it too, so it must not happen when the test waits for the sync of a commit.
+    let filler = "f".repeat(100_000);
+    block_on(append_all(&storage, ARCHIVE, &[&*filler; 20]))?;
+    block_on(clear(&storage, ARCHIVE))?;
+    let commits = storage.commits()?;
+    let (committing, release) = backend.block_next_sync();
+    let first = waiting(&storage, message("first")?);
+    committing.recv_timeout(TIMEOUT)?;
+
+    let mut second = waiting(&storage, message("second")?);
+    let mut write = Box::pin(storage.begin_write());
+    assert!(poll(write.as_mut()).is_pending());
+    let mut later = Vec::new();
+    for _ in 0..300 {
+        later.push(waiting(&storage, message("later")?));
+    }
+    release.send(())?;
+    block_on(first)?;
+
+    let (committing, release) = backend.block_next_sync();
+    assert!(poll(second.as_mut()).is_pending());
+    committing.recv_timeout(TIMEOUT)?;
+    for append in &mut later {
+        assert!(poll(append.as_mut()).is_pending());
+    }
+    release.send(())?;
+    block_on(second)?;
+    let mut rest = later.split_off(255);
+    for append in later {
+        block_on(append)?;
+    }
+    for append in &mut rest {
+        assert!(poll(append.as_mut()).is_pending());
+    }
+    let writer = block_on(write)?;
+    assert_eq!(storage.commits()?, commits + 2);
+    drop(writer);
+    for append in rest {
+        block_on(append)?;
+    }
+    assert_eq!(storage.commits()?, commits + 3);
+    Ok(())
+}
+
+#[test]
+fn callers_dropped_during_the_commit_leave_whole_messages() -> TestResult {
+    let (storage, backend) = observed_storage()?;
+    block_on(seed(&storage))?;
+    let writer = block_on(storage.begin_write())?;
+    let mut leader = waiting(&storage, message("leader")?);
+    let follower = waiting(&storage, message("follower")?);
+    let last = waiting(&storage, message("last")?);
+    drop(writer);
+    let (committing, release) = backend.block_next_sync();
+    assert!(poll(leader.as_mut()).is_pending());
+    committing.recv_timeout(TIMEOUT)?;
+    drop(leader);
+    drop(follower);
+    release.send(())?;
+    let outcomes = block_on(last)?;
+    stored_id(outcomes[0])?;
+    stored_id(outcomes[1])?;
+    for archive in [ARCHIVE, NEIGHBOUR] {
+        assert_eq!(
+            block_on(all_payloads(&storage, archive))?,
+            ["leader", "follower", "last"]
+        );
+    }
+    block_on(assert_usage_matches_rows(&storage))
+}
+
+#[test]
+fn a_failed_commit_fails_every_append_of_the_batch() -> TestResult {
+    let (storage, backend) = failing_storage()?;
+    block_on(seed(&storage))?;
+    let writer = block_on(storage.begin_write())?;
+    let appends = ["1", "2", "3"]
+        .into_iter()
+        .map(|payload| Ok(waiting(&storage, message(payload)?)))
+        .collect::<TestResult<Vec<_>>>()?;
+    drop(writer);
+    backend.fail_next_sync();
+    for append in appends {
+        let Err(ArchiveError::Storage(error)) = block_on(append) else {
+            return Err("append did not fail".into());
+        };
+        assert_eq!(error.kind(), StorageErrorKind::CommitUnknown);
+    }
+    let failures: Vec<_> = storage
+        .metrics()
+        .failures()
+        .filter(|(.., count)| *count > 0)
+        .collect();
+    assert_eq!(
+        failures,
+        [(StoreOperation::Commit, StorageErrorKind::CommitUnknown, 1)]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_panic_during_the_commit_leaves_no_append_waiting() -> TestResult {
+    let (storage, backend) = failing_storage()?;
+    block_on(seed(&storage))?;
+    let writer = block_on(storage.begin_write())?;
+    let leader = waiting(&storage, message("leader")?);
+    let follower = waiting(&storage, message("follower")?);
+    drop(writer);
+    backend.panic_in_next_sync();
+    assert!(catch_unwind(AssertUnwindSafe(|| block_on(leader))).is_err());
+    let Err(ArchiveError::Storage(error)) = block_on(follower) else {
+        return Err("append did not fail".into());
+    };
+    assert_eq!(error.kind(), StorageErrorKind::CommitUnknown);
+    let _ = block_on(storage.append_archive(message("next")?));
+    Ok(())
+}
+
+#[test]
+fn concurrent_appends_store_each_entry_once_in_increasing_positions() -> TestResult {
+    const THREADS: usize = 8;
+    const MESSAGES: usize = 40;
+
+    let storage = RedbStorage::new(database()?)?;
+    block_on(seed(&storage))?;
+    let worker = |thread: usize| {
+        let mut written = Vec::new();
+        for index in 0..MESSAGES {
+            let payload = format!("{thread}-{index}");
+            let outcomes = block_on(storage.append_archive(message(&payload)?))?;
+            written.push((payload, [stored_id(outcomes[0])?, stored_id(outcomes[1])?]));
+        }
+        TestResult::Ok(written)
+    };
+    let (sender, receiver) = mpsc::channel();
+    thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let sender = sender.clone();
+            scope.spawn(move || sender.send(worker(thread).map_err(|error| error.to_string())));
+        }
+    });
+    drop(sender);
+    let ids = receiver.into_iter().collect::<Result<Vec<_>, String>>()?;
+
+    for (side, archive) in [ARCHIVE, NEIGHBOUR].into_iter().enumerate() {
+        let mut expected = BTreeMap::new();
+        for written in &ids {
+            assert!(written.is_sorted_by(|(_, a), (_, b)| a[side].position() < b[side].position()));
+            for (payload, ids) in written {
+                assert!(expected.insert(ids[side], payload.clone()).is_none());
+            }
+        }
+        assert_eq!(expected.len(), THREADS * MESSAGES);
+        let expected: Vec<_> = expected.into_values().collect();
+        assert_eq!(block_on(all_payloads(&storage, archive))?, expected);
+    }
+    block_on(assert_usage_matches_rows(&storage))
+}
+
+#[test]
+fn shutdown_with_waiting_appends_leaves_whole_messages() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("storage.redb");
+    {
+        let storage = RedbStorage::open(&path)?;
+        block_on(seed(&storage))?;
+        let _appends = (0..20)
+            .map(|index| {
+                let mut append = Box::pin(storage.append_archive(message(&index.to_string())?));
+                let _ = poll(append.as_mut());
+                Ok(append)
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    let storage = loop {
+        match RedbStorage::open(&path) {
+            Ok(storage) => break storage,
+            Err(_) if Instant::now() < deadline => thread::yield_now(),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let sent = block_on(all_payloads(&storage, ARCHIVE))?;
+    assert_eq!(block_on(all_payloads(&storage, NEIGHBOUR))?, sent);
+    block_on(assert_usage_matches_rows(&storage))?;
+    stored_id(block_on(storage.append_archive(message("next")?))?[0])?;
     Ok(())
 }

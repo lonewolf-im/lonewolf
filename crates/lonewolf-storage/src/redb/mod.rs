@@ -19,6 +19,8 @@ use lonewolf_auth::server::ScramDecoy;
 use lonewolf_util::blocking::BlockingExecutor;
 use parking_lot::Mutex as PlMutex;
 
+use crate::archive::redb::PreparedAppend;
+use crate::archive::{ArchiveAppend, ArchiveError, NewArchiveEntry};
 use crate::metrics::{ReadSnapshot, StoreMetrics, StoreOperation};
 use crate::storage::{CommitObserver, ReadTransaction, Storage, WriteTransaction};
 use crate::{
@@ -26,8 +28,11 @@ use crate::{
     roster, vcard,
 };
 
+mod appends;
 mod error;
 mod jid;
+
+use appends::{AppendQueue, Turn};
 
 pub(crate) use error::{commit_error, storage_error};
 pub(crate) use jid::{decode_contact, report_skipped, with_stored_jid};
@@ -48,6 +53,7 @@ struct Inner {
     writes: BlockingExecutor,
     /// Limits admission so the writer thread can run existing transactions without waiting on redb's writer lock.
     writer: Arc<Mutex<()>>,
+    appends: AppendQueue,
     decoy: ScramDecoy,
     metrics: Arc<StoreMetrics>,
 }
@@ -92,6 +98,21 @@ impl Inner {
         let mut shared = self.shared.lock();
         self.commits.fetch_add(1, Ordering::AcqRel);
         shared.take()
+    }
+
+    fn commit(
+        &self,
+        transaction: RedbWriteTransaction,
+        observer: &mut impl CommitObserver,
+    ) -> Result<(), StorageError> {
+        observer.before_commit();
+        let retirement = RetireSnapshot(Some(self));
+        let result = transaction.commit().map_err(commit_error);
+        // Retire the old snapshot before the observer makes this commit visible.
+        let retired = retirement.finish();
+        observer.after_commit(result.is_ok());
+        drop(retired);
+        result
     }
 }
 
@@ -151,6 +172,7 @@ impl RedbBackend {
                 reads: BlockingExecutor::new(const { NonZeroUsize::new(32).unwrap() }),
                 writes: BlockingExecutor::new(NonZeroUsize::MIN),
                 writer: Arc::new(Mutex::new(())),
+                appends: AppendQueue::new(),
                 decoy,
                 metrics: Arc::new(StoreMetrics::new()),
             }),
@@ -283,6 +305,29 @@ impl Storage for RedbBackend {
     fn scram_decoy(&self) -> &ScramDecoy {
         &self.inner.decoy
     }
+
+    /// Calls that overlap share one commit. A caller that stops waiting withdraws its call, unless a batch has taken it.
+    async fn append_archive(
+        &self,
+        entries: Vec<NewArchiveEntry>,
+    ) -> Result<Vec<ArchiveAppend>, ArchiveError> {
+        let entries = entries
+            .into_iter()
+            .map(PreparedAppend::from_entry)
+            .collect::<Result<_, _>>()?;
+        let mut place = self.inner.appends.join(entries).await;
+        if let Turn::Done(result) = place.turn().await {
+            return result;
+        }
+        let requested = Instant::now();
+        let writer = Arc::clone(&self.inner.writer).lock_arc().await;
+        let inner = Arc::clone(&self.inner);
+        let leader = place.ticket();
+        self.inner
+            .writes
+            .run(move || inner.append_batch(leader, writer, requested))
+            .await
+    }
 }
 
 impl RedbBackendRead {
@@ -352,16 +397,7 @@ impl WriteTransaction for RedbBackendWrite {
         })?;
         let started = Instant::now();
         let result = writes
-            .run(move || {
-                observer.before_commit();
-                let retirement = RetireSnapshot(Some(&inner));
-                let result = transaction.commit().map_err(commit_error);
-                // Retire the old snapshot before the observer makes this commit visible.
-                let retired = retirement.finish();
-                observer.after_commit(result.is_ok());
-                drop(retired);
-                result
-            })
+            .run(move || inner.commit(transaction, &mut observer))
             .await;
         metrics
             .commit_duration()

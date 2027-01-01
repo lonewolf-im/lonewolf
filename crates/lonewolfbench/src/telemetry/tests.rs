@@ -169,6 +169,8 @@ fn output_cap_rolls_back_whole_record_without_growth() {
         error: None,
         bytes: 0,
         duration_ns: 1,
+        storage_commit_duration: None,
+        storage_write_wait_duration: None,
         openmetrics: Some("# EOF\n"),
     };
     assert!(append_raw(&mut raw, 1024, &sample));
@@ -348,6 +350,102 @@ fn connection_gauge_sums_distinct_listeners_and_rejects_whole_invalid_aggregates
         let snapshot = parse_snapshot(&format!("{invalid}# EOF\n"))?;
         assert_eq!(snapshot.connections, None);
         assert!(snapshot.invalid_samples);
+    }
+    Ok(())
+}
+
+fn recorded_sample(metrics: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let mut sampling = Sampling {
+        report: report(),
+        raw: Vec::new(),
+        server: Resources::default(),
+        generator: Resources::default(),
+        output_limited: false,
+        ready: ReadyBoundary { completion: None },
+    };
+    let sample = ScopeSample {
+        scope: "server",
+        body: Ok(metrics.into()),
+        steal: None,
+        start_ns: 1,
+        end_ns: 2,
+    };
+    sampling.record(&sample, 0, None, PhaseName::Measurement);
+    Ok(serde_json::from_slice(&sampling.raw)?)
+}
+
+#[test]
+fn storage_histogram_totals_reach_the_sample() -> TestResult {
+    let sample = recorded_sample(
+        "# TYPE lonewolf_storage_commit_duration_seconds histogram\n\
+         lonewolf_storage_commit_duration_seconds_sum{store=\"primary\"} 1.5\n\
+         lonewolf_storage_commit_duration_seconds_count{store=\"primary\"} 700\n\
+         lonewolf_storage_commit_duration_seconds_bucket{le=\"0.0005\",store=\"primary\"} 3\n\
+         lonewolf_storage_commit_duration_seconds_bucket{le=\"+Inf\",store=\"primary\"} 700\n\
+         lonewolf_storage_write_wait_duration_seconds_sum{store=\"primary\"} 0.25\n\
+         lonewolf_storage_write_wait_duration_seconds_count{store=\"primary\"} 701\n\
+         # EOF\n",
+    )?;
+    assert_eq!(
+        sample["storage_commit_duration"],
+        serde_json::json!({"count": 700, "sum_seconds": 1.5})
+    );
+    assert_eq!(
+        sample["storage_write_wait_duration"],
+        serde_json::json!({"count": 701, "sum_seconds": 0.25})
+    );
+    Ok(())
+}
+
+#[test]
+fn a_server_without_storage_histograms_still_gives_a_sample() -> TestResult {
+    let metrics = body("1", "1");
+    let snapshot = parse_snapshot(&metrics)?;
+    assert!(!snapshot.invalid_samples);
+    assert_eq!(snapshot.cpu_seconds, Some(1.0));
+    assert_eq!(snapshot.storage_commits, None);
+    assert_eq!(snapshot.storage_write_waits, None);
+    let sample = recorded_sample(&metrics)?;
+    assert_eq!(sample["status"], "ok");
+    assert!(sample["storage_commit_duration"].is_null());
+    assert!(sample["storage_write_wait_duration"].is_null());
+    Ok(())
+}
+
+#[test]
+fn storage_histograms_sum_distinct_stores_and_reject_whole_invalid_families() -> TestResult {
+    let distinct = parse_snapshot(
+        "lonewolf_storage_commit_duration_seconds_sum{store=\"a\"} 0.5\n\
+         lonewolf_storage_commit_duration_seconds_count{store=\"a\"} 2\n\
+         lonewolf_storage_commit_duration_seconds_sum{store=\"b\"} 1.0\n\
+         lonewolf_storage_commit_duration_seconds_count{store=\"b\"} 3\n\
+         # EOF\n",
+    )?;
+    assert!(!distinct.invalid_samples);
+    assert_eq!(
+        distinct.storage_commits,
+        Some(HistogramTotals {
+            count: 5,
+            sum_seconds: 1.5,
+        })
+    );
+    for invalid in [
+        "_count{store=\"a\"} 2\n",
+        "_sum{store=\"a\"} 2\n",
+        "_count{store=\"a\"} 2\nlonewolf_storage_commit_duration_seconds_sum{store=\"b\"} 1\n",
+        "_count{store=\"a\"} 2\nlonewolf_storage_commit_duration_seconds_count{store=\"a\"} 2\nlonewolf_storage_commit_duration_seconds_sum{store=\"a\"} 1\n",
+        "_count{store=\"a\"} 1.5\nlonewolf_storage_commit_duration_seconds_sum{store=\"a\"} 1\n",
+        "_count{store=\"a\"} 2\nlonewolf_storage_commit_duration_seconds_sum{store=\"a\"} NaN\n",
+        "_count{store=\"a\"} 18446744073709551615\nlonewolf_storage_commit_duration_seconds_sum{store=\"a\"} 1\nlonewolf_storage_commit_duration_seconds_count{store=\"b\"} 1\nlonewolf_storage_commit_duration_seconds_sum{store=\"b\"} 1\n",
+        "_count 2\nlonewolf_storage_commit_duration_seconds_sum 1\n",
+        "_count{store=\"a\",x=\"1\"} 2\nlonewolf_storage_commit_duration_seconds_sum{store=\"a\",x=\"1\"} 1\n",
+    ] {
+        let snapshot = parse_snapshot(&format!(
+            "process_cpu_seconds_total 1\nlonewolf_storage_commit_duration_seconds{invalid}# EOF\n"
+        ))?;
+        assert!(snapshot.invalid_samples, "{invalid}");
+        assert_eq!(snapshot.storage_commits, None, "{invalid}");
+        assert_eq!(snapshot.cpu_seconds, Some(1.0), "{invalid}");
     }
     Ok(())
 }

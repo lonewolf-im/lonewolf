@@ -12,7 +12,7 @@ use crate::{
 use http_body_util::{BodyExt, Empty};
 use hyper::{Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use openmetrics::{MetricSnapshot, derive_interval, parse_snapshot};
+use openmetrics::{HistogramTotals, MetricSnapshot, derive_interval, parse_snapshot};
 use prometheus_client::{encoding::text::encode, registry::Registry};
 use serde::Serialize;
 use std::{
@@ -251,6 +251,8 @@ struct Sample<'a> {
     error: Option<&'static str>,
     bytes: usize,
     duration_ns: u64,
+    storage_commit_duration: Option<HistogramTotals>,
+    storage_write_wait_duration: Option<HistogramTotals>,
     openmetrics: Option<&'a str>,
 }
 
@@ -716,6 +718,10 @@ impl Sampling {
             .err()
             .copied()
             .or_else(|| parsed.is_none().then_some("parse"));
+        let (storage_commit_duration, storage_write_wait_duration) =
+            parsed.as_ref().map_or((None, None), |snapshot| {
+                (snapshot.storage_commits, snapshot.storage_write_waits)
+            });
         if let Some(snapshot) = parsed {
             report.samples_ok += 1;
             if scope == "server" {
@@ -749,6 +755,8 @@ impl Sampling {
                     error,
                     bytes,
                     duration_ns: se - ss,
+                    storage_commit_duration,
+                    storage_write_wait_duration,
                     openmetrics: if error.is_none() {
                         body.as_deref().ok()
                     } else {

@@ -125,12 +125,13 @@ fn a_message_whose_addresses_take_much_memory_arrives_and_the_stream_goes_on() -
     server.suite.create_account("alice", PASSWORD)?;
     let mut alice = server.suite.connect("alice", PASSWORD, "phone")?;
     let head = "<message from='carol@b.test/desk' to='alice@a.test/phone' type='chat'";
-    let id = stamp(&format!("x@x/{}", "\u{958}".repeat(170)), "kept");
-    peer.send(&format!("{head} id='large'>{}</message>", id.repeat(6_500)))?;
+    // Normalization makes this character three times as long.
+    let id = stamp(&format!("x@x/{}", "\u{1d160}".repeat(85)), "kept");
+    peer.send(&format!("{head} id='large'>{}</message>", id.repeat(7_000)))?;
     peer.send(&format!("{head} id='next'>{HELLO}</message>"))?;
     let large = alice.receive_with_max_bytes(4_194_304)?;
     assert_eq!(large.attribute("id"), Some("large"));
-    assert_eq!(large.children.len(), 6_500);
+    assert_eq!(large.children.len(), 7_000);
     let next = alice.receive()?;
     assert_eq!(next.attribute("id"), Some("next"));
     stanza_id(&next, "alice@a.test")?;

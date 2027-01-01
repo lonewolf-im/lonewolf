@@ -915,9 +915,10 @@ fn a_service_gets_no_id_in_the_name_of_the_sender_and_its_error_returns_the_mess
             }
 
             if !names.is_empty() {
-                let filler = "<a b=''/>".repeat(60_000);
-                let large = error.replace("<error", &format!("{filler}<error"));
-                let large = parsed_with(1_048_576, 67_108_864, &large).await?;
+                let text = "x".repeat(DEFAULT_MAX_RESERVED_BYTES);
+                let large = error.replace("<error", &format!("<a>{text}</a><error"));
+                let limit = 2 * DEFAULT_MAX_RESERVED_BYTES;
+                let large = parsed_with(limit, limit, &large).await?;
                 session
                     .handle_stanza(large)
                     .await

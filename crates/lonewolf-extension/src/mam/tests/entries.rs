@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use lonewolf_storage::archive::ARCHIVE_ENTRY_OVERHEAD_BYTES;
 use lonewolf_xmpp::stanza::MessageType;
 
 use super::{JULIET, NURSE, Rig, TestResult, byte_limit, children, meta};
@@ -252,6 +253,33 @@ fn a_document_far_longer_than_its_message_is_not_kept() -> TestResult {
         let sample = format!("mam_messages_total{{outcome=\"{outcome}\"}} 1");
         assert_eq!(rig.samples()?, [sample]);
     }
+    Ok(())
+}
+
+#[test]
+fn an_entry_counts_at_most_three_times_its_message_and_9_kib() -> TestResult {
+    let long = "l".repeat(1_023);
+    let namespace = "n".repeat(2_500);
+    let message = |children| {
+        format!(
+            "<message from='juliet@capulet.example/balcony' to='{long}@montague.example/{long}' type='chat' id='{}' xmlns:p='urn:{namespace}'><body/>{}</message>",
+            "i".repeat(5_900),
+            "<p:a/>".repeat(children)
+        )
+    };
+    let rig = Rig::new()?;
+    for children in 1..20 {
+        rig.send(&message(children))?;
+    }
+    let entries = rig.entries(JULIET)?;
+    let largest = entries.last().ok_or("no entry")?;
+    let length = message(entries.len()).len();
+    let counted = ARCHIVE_ENTRY_OVERHEAD_BYTES as usize
+        + 2 * largest.peer.len()
+        + largest.meta.len()
+        + largest.payload.len();
+    assert!(counted > 2 * length + 4_096, "{counted} {length}");
+    assert!(counted <= 3 * length + 9_216, "{counted} {length}");
     Ok(())
 }
 

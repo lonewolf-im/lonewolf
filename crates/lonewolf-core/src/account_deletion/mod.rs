@@ -8,6 +8,7 @@ use async_channel::{Receiver, Sender};
 use futures_channel::oneshot;
 use lonewolf_admin::{AccountDeleter, DeleterError};
 use lonewolf_storage::account::{AccountError, AccountKey, AccountWrites, clear_personal_eventing};
+use lonewolf_storage::archive::{ArchiveError, ArchiveWrites};
 use lonewolf_storage::blocking::BlockingWrites;
 use lonewolf_storage::offline::{OfflineError, OfflineWrites};
 use lonewolf_storage::private::{PrivateXmlError, PrivateXmlWrites};
@@ -115,6 +116,13 @@ async fn delete<A: ChunkAllocator + Clone>(
         .await
         .map_err(|error| match error {
             PrivateXmlError::Storage(error) => DeleterError::from(error),
+            error => DeleterError::Other(Box::new(error)),
+        })?;
+    transaction
+        .clear_archive(account.as_str())
+        .await
+        .map_err(|error| match error {
+            ArchiveError::Storage(error) => DeleterError::from(error),
             error => DeleterError::Other(Box::new(error)),
         })?;
     clear_personal_eventing(&mut transaction, account).await?;

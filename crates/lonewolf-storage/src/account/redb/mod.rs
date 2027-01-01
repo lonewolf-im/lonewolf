@@ -204,7 +204,7 @@ fn list_accounts<T: ReadableTable<&'static str, &'static [u8]>>(
     Ok(accounts)
 }
 
-fn decode_account_key(text: &str) -> Result<AccountKey, StorageError> {
+pub(crate) fn decode_account_key(text: &str) -> Result<AccountKey, StorageError> {
     with_stored_jid(text, MAX_PART_LEN * 2 + 1, Jid::parse_stored_in, |jid| {
         AccountKey::try_from(jid)
             .map_err(|error| StorageError::with_source(StorageErrorKind::CorruptData, error))

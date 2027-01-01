@@ -814,6 +814,10 @@ mod tests {
     use lonewolf_auth::server::ScramDecoy;
     use lonewolf_storage::ReadTransaction;
     use lonewolf_storage::account::Account;
+    use lonewolf_storage::archive::{
+        ArchiveAppend, ArchiveError, ArchiveId, ArchiveOrder, ArchivePage, ArchiveRange,
+        ArchiveReads, ArchiveUsage, ArchiveWrites, NewArchiveEntry, StoredArchiveEntry,
+    };
     use lonewolf_storage::blocking::{
         BlockChange, BlockDelta, BlockError, BlockingReads, BlockingWrites,
     };
@@ -1339,6 +1343,74 @@ mod tests {
         }
 
         async fn clear_private_xml(&mut self, _: &AccountKey) -> Result<(), PrivateXmlError> {
+            unreachable!()
+        }
+    }
+
+    impl ArchiveReads for MemoryTransaction {
+        async fn archive_entry(
+            &self,
+            _: &str,
+            _: ArchiveId,
+        ) -> Result<Option<StoredArchiveEntry>, ArchiveError> {
+            unreachable!()
+        }
+
+        async fn archive_page(
+            &self,
+            _: &str,
+            _: ArchiveRange<'_>,
+            _: ArchiveOrder,
+            _: NonZeroUsize,
+            _: NonZeroUsize,
+            _: ArchivePage,
+        ) -> Result<ArchivePage, ArchiveError> {
+            unreachable!()
+        }
+
+        async fn archive_bounds(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<Option<(ArchiveId, ArchiveId)>, ArchiveError> {
+            unreachable!()
+        }
+
+        async fn archive_usage(&self, _: &str) -> Result<Option<ArchiveUsage>, ArchiveError> {
+            unreachable!()
+        }
+
+        async fn archives_after(
+            &self,
+            _: Option<&str>,
+            _: NonZeroUsize,
+        ) -> Result<Vec<(Box<str>, ArchiveUsage)>, ArchiveError> {
+            unreachable!()
+        }
+
+        async fn archive_guard_exists(&self, _: &str) -> Result<bool, ArchiveError> {
+            unreachable!()
+        }
+    }
+
+    impl ArchiveWrites for MemoryTransaction {
+        async fn append_archive_entry(
+            &mut self,
+            _: &NewArchiveEntry,
+        ) -> Result<ArchiveAppend, ArchiveError> {
+            unreachable!()
+        }
+
+        async fn trim_archive(
+            &mut self,
+            _: &str,
+            _: u64,
+            _: NonZeroUsize,
+        ) -> Result<u32, ArchiveError> {
+            unreachable!()
+        }
+
+        async fn clear_archive(&mut self, _: &str) -> Result<u64, ArchiveError> {
             unreachable!()
         }
     }

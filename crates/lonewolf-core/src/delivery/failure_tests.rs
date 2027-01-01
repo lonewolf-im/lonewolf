@@ -7,6 +7,10 @@ use compio::runtime::Runtime;
 use futures_channel::oneshot;
 use lonewolf_auth::scram::{ScramCredentials, ScramHash, ScramVerifier};
 use lonewolf_storage::account::*;
+use lonewolf_storage::archive::{
+    ArchiveAppend, ArchiveError, ArchiveId, ArchiveOrder, ArchivePage, ArchiveRange, ArchiveReads,
+    ArchiveUsage, ArchiveWrites, NewArchiveEntry, StoredArchiveEntry,
+};
 use lonewolf_storage::blocking::{
     BlockChange, BlockDelta, BlockError, BlockingReads, BlockingWrites,
 };
@@ -239,6 +243,74 @@ impl PrivateXmlWrites for HeldCommit {
     }
 
     async fn clear_private_xml(&mut self, _: &AccountKey) -> Result<(), PrivateXmlError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+}
+
+impl ArchiveReads for HeldCommit {
+    async fn archive_entry(
+        &self,
+        _: &str,
+        _: ArchiveId,
+    ) -> Result<Option<StoredArchiveEntry>, ArchiveError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn archive_page(
+        &self,
+        _: &str,
+        _: ArchiveRange<'_>,
+        _: ArchiveOrder,
+        _: NonZeroUsize,
+        _: NonZeroUsize,
+        _: ArchivePage,
+    ) -> Result<ArchivePage, ArchiveError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn archive_bounds(
+        &self,
+        _: &str,
+        _: u64,
+    ) -> Result<Option<(ArchiveId, ArchiveId)>, ArchiveError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn archive_usage(&self, _: &str) -> Result<Option<ArchiveUsage>, ArchiveError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn archives_after(
+        &self,
+        _: Option<&str>,
+        _: NonZeroUsize,
+    ) -> Result<Vec<(Box<str>, ArchiveUsage)>, ArchiveError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn archive_guard_exists(&self, _: &str) -> Result<bool, ArchiveError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+}
+
+impl ArchiveWrites for HeldCommit {
+    async fn append_archive_entry(
+        &mut self,
+        _: &NewArchiveEntry,
+    ) -> Result<ArchiveAppend, ArchiveError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn trim_archive(
+        &mut self,
+        _: &str,
+        _: u64,
+        _: NonZeroUsize,
+    ) -> Result<u32, ArchiveError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn clear_archive(&mut self, _: &str) -> Result<u64, ArchiveError> {
         unreachable!("commit test cannot use storage operations")
     }
 }

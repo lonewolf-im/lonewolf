@@ -6,6 +6,7 @@
 compile_error!("Lonewolf supports Unix targets only.");
 
 pub mod account;
+pub mod archive;
 pub mod blocking;
 pub mod cache;
 pub mod metrics;

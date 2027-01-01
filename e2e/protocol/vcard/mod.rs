@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod component;
 mod s2s;
 
 use std::fs;
@@ -62,6 +63,23 @@ fn publish(client: &mut Client, resource: &str, payload: &str) -> TestResult {
         .is_empty()
     );
     Ok(())
+}
+
+const LONG_ID_BYTES: usize = 350_000;
+
+/// Stores a vCard that fits in a reply with a short ID, but not in one with an ID of `LONG_ID_BYTES`.
+fn store_large_card(suite: &C2sSuite) -> TestResult {
+    let field = "<X a='' b='' c='' d='' e='' f='' g='' h='' i='' j='' k=''/>";
+    suite.create_account("alice", PASSWORD)?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    alice.send(&format!(
+        "<iq type='set' id='store'><vCard xmlns='vcard-temp'>{}</vCard></iq>",
+        field.repeat(3_520)
+    ))?;
+    let reply = alice.receive()?;
+    assert_eq!(reply.attribute("id"), Some("store"), "{reply:?}");
+    assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
+    alice.close()
 }
 
 fn own_card(client: &mut Client, resource: &str) -> TestResult<Element> {

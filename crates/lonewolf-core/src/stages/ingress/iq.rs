@@ -17,8 +17,8 @@ use lonewolf_storage::{RedbRead, RedbStorage, Storage};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::jid::{Jid, JidRef};
 use lonewolf_xmpp::stanza::{
-    ApplicationCondition, Element, IqType, Stanza, StanzaError, StanzaErrorCondition,
-    StanzaErrorText, StanzaRef, XML_NAMESPACE,
+    ApplicationCondition, Element, IqType, Stanza, StanzaError, StanzaErrorClass,
+    StanzaErrorCondition, StanzaErrorText, StanzaRef, XML_NAMESPACE,
 };
 
 use super::Origin;
@@ -1585,7 +1585,22 @@ pub(crate) fn render_answer<A: ChunkAllocator + Clone>(
                     );
                 }
             }
-            let stanza = result_reply(&view, sender_ref, payload, &mut response)?;
+            let stanza = match result_reply(&view, sender_ref, payload, &mut response) {
+                // The content can leave too little room for the reply around it, and a retry would not help.
+                Err(error) if error.exceeds_stanza_limit() => {
+                    return include_error_reply(
+                        allocator,
+                        &request,
+                        arena,
+                        sender,
+                        StanzaError {
+                            class: StanzaErrorClass::Cancel,
+                            ..StanzaErrorCondition::ResourceConstraint.into()
+                        },
+                    );
+                }
+                stanza => stanza?,
+            };
             if results.is_empty() {
                 Ok(AnswerStanzas::One {
                     stanza,

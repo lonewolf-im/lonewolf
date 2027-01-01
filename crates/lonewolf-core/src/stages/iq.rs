@@ -151,7 +151,7 @@ pub(crate) fn result_reply<A: ChunkAllocator>(
     sender: JidRef<'_>,
     payload: Option<Element>,
     response: &mut Arena<A>,
-) -> Result<Stanza, ReplyError> {
+) -> Result<Stanza, BuildError> {
     let recipient = sender.clone_in(response)?;
     let from = request
         .to()?
@@ -168,7 +168,7 @@ pub(crate) fn result_reply<A: ChunkAllocator>(
     if let Some(payload) = payload {
         builder = builder.child(payload)?;
     }
-    Ok(builder.build()?)
+    builder.build()
 }
 
 pub(crate) fn error_reply_omitting_payload<A: ChunkAllocator>(

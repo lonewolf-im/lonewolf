@@ -2,12 +2,14 @@
 
 mod access;
 mod answers;
+mod examined;
 mod filters;
 mod limits;
 mod paging;
 mod refusals;
 
 use std::error::Error;
+use std::num::NonZeroUsize;
 
 use futures_executor::block_on;
 use lonewolf_storage::Storage;
@@ -17,7 +19,7 @@ use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{Parsed, ParserConfig, parse_element};
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, rsm};
 
-use super::{Answer, NAMESPACE, Scope, metadata, parse, run};
+use super::{Answer, MAX_EXAMINED_ENTRIES, NAMESPACE, Scope, metadata, parse, run};
 use crate::archive::ArchiveId;
 use crate::delivery::HandlerError;
 use crate::mam::entry::AccountRenderer;
@@ -61,7 +63,7 @@ fn texts(ids: &[ArchiveId]) -> Vec<String> {
 
 fn element(xml: &str) -> TestResult<Parsed<Element, GlobalChunkAllocator>> {
     let config = ParserConfig {
-        max_stanza_bytes: std::num::NonZeroUsize::MAX,
+        max_stanza_bytes: NonZeroUsize::MAX,
         arena: ArenaConfig::default(),
     };
     Ok(block_on(parse_element(
@@ -126,12 +128,14 @@ struct Allowed {
     oldest: u64,
     with: bool,
     groupchat_field: bool,
+    examined: NonZeroUsize,
 }
 
 const EVERYTHING: Allowed = Allowed {
     oldest: 0,
     with: true,
     groupchat_field: true,
+    examined: MAX_EXAMINED_ENTRIES,
 };
 
 struct Archive {
@@ -206,6 +210,7 @@ impl Archive {
             oldest: allowed.oldest,
             with_allowed: allowed.with,
             groupchat_field: allowed.groupchat_field,
+            max_examined: allowed.examined,
         };
         let requester = requester.resolve(&addresses)?;
         let mut response = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
@@ -251,6 +256,7 @@ impl Archive {
             oldest,
             with_allowed: true,
             groupchat_field: true,
+            max_examined: MAX_EXAMINED_ENTRIES,
         };
         let mut response = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
         let element = block_on(async {

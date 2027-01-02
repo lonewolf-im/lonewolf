@@ -26,6 +26,16 @@ pub(super) const MAX_RESULT_BYTES: usize = 6 * 1_048_576;
 
 type Content = Parsed<Element, GlobalChunkAllocator>;
 
+/// Why a page has no more results.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum End {
+    /// No other entry matches in the direction of the page.
+    Complete,
+    Full,
+    /// Holds the last entry that the query examined. Entries beyond it can match.
+    Limit(Option<ArchiveId>),
+}
+
 /// Builds the results of one page in the order in which the entries are read.
 pub(super) struct Page<'a, A: ChunkAllocator> {
     archive: Jid,
@@ -181,10 +191,9 @@ impl<'a, A: ChunkAllocator> Page<'a, A> {
         .build()
     }
 
-    /// `complete` tells whether no other entry matches in the direction of `order`.
     pub(super) fn finish(
         mut self,
-        complete: bool,
+        end: End,
         order: ArchiveOrder,
         flipped: bool,
     ) -> Result<Answer, HandlerError> {
@@ -192,7 +201,12 @@ impl<'a, A: ChunkAllocator> Page<'a, A> {
         if newest_first != flipped {
             self.results.reverse();
         }
-        let ends = self.ends.map(|(first, last)| {
+        // Without a result, the client can only go on from the last entry that did not match.
+        let examined = match end {
+            End::Limit(examined) => examined.map(|id| (id, id)),
+            End::Complete | End::Full => None,
+        };
+        let ends = self.ends.or(examined).map(|(first, last)| {
             if newest_first {
                 (last, first)
             } else {
@@ -219,6 +233,7 @@ impl<'a, A: ChunkAllocator> Page<'a, A> {
                 );
             }
         }
+        let complete = matches!(end, End::Complete);
         let fin = fin(ends, complete, self.arena).map_err(build_error)?;
         Ok(Answer {
             results: self.results,

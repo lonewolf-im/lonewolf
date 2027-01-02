@@ -21,7 +21,7 @@ use crate::REPLAY_PAGE_BYTES;
 use crate::archive::{ARCHIVE_ID_BYTES, ArchiveId, id_text};
 use crate::delivery::{Failure, FailureKind, HandlerError};
 use crate::time::{MILLIS_STAMP_BYTES, stamp_millis};
-use page::Page;
+use page::{End, Page};
 pub(crate) use parse::{Query, form, parse};
 
 pub(crate) const NAMESPACE: &str = "urn:xmpp:mam:2";
@@ -34,6 +34,8 @@ const MAX_IDS: usize = 100;
 const MAX_QUERY_ID_BYTES: usize = 1_024;
 /// How many entries one read takes when most of them can fail the filter. Their metadata has no other limit.
 const SCAN_ENTRIES: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+/// Bounds the time of one query, because the messages of the account wait for it.
+pub(crate) const MAX_EXAMINED_ENTRIES: NonZeroUsize = NonZeroUsize::new(50_000).unwrap();
 
 pub(crate) struct Scope<'a> {
     /// The bare JID of the archive, which is also its name in storage.
@@ -44,6 +46,8 @@ pub(crate) struct Scope<'a> {
     pub(crate) with_allowed: bool,
     /// Whether the archive knows the `include-groupchat` field. Otherwise it is an unknown field.
     pub(crate) groupchat_field: bool,
+    /// How many entries one query may read, whether they match or not.
+    pub(crate) max_examined: NonZeroUsize,
 }
 
 /// Turns one stored entry into the message inside `<forwarded/>`.
@@ -105,10 +109,11 @@ where
         archive: scope.archive.as_str(),
         with: query.with,
         order,
+        max_examined: scope.max_examined,
         render,
     };
-    let complete = match range {
-        None => true,
+    let end = match range {
+        None => End::Complete,
         Some(range) if query.ids.is_empty() => source.fill(&mut page, [range]).await?,
         Some((from, through)) => {
             ids.retain(|position| (from..=through).contains(position));
@@ -121,7 +126,7 @@ where
             source.fill(&mut page, spans).await?
         }
     };
-    page.finish(complete, order, query.flipped)
+    page.finish(end, order, query.flipped)
 }
 
 /// The positions that the query's times and IDs select, or `None` when they end before every position.
@@ -189,16 +194,17 @@ struct Source<'a, T, V> {
     archive: &'a str,
     with: Option<JidRef<'a>>,
     order: ArchiveOrder,
+    max_examined: NonZeroUsize,
     render: &'a V,
 }
 
 impl<T: ArchiveReads, V> Source<'_, T, V> {
-    /// Adds the matching entries of `spans` until the page is full. Returns whether no other entry matches.
+    /// Adds the matching entries of `spans` until the page or the number of examined entries is full.
     async fn fill<A: ChunkAllocator>(
         &self,
         page: &mut Page<'_, A>,
         spans: impl IntoIterator<Item = Span>,
-    ) -> Result<bool, HandlerError>
+    ) -> Result<End, HandlerError>
     where
         V: Render<A>,
     {
@@ -207,13 +213,17 @@ impl<T: ArchiveReads, V> Source<'_, T, V> {
             .with
             .filter(|with| with.is_full())
             .map(|with| with.as_str());
-        let limit = match full {
+        let read_entries = match full {
             Some(_) => SCAN_ENTRIES,
             None => NonZeroUsize::new(page.limit()).unwrap_or(NonZeroUsize::MIN),
         };
         let mut stored = ArchivePage::default();
+        let (mut unexamined, mut examined) = (self.max_examined.get(), None);
         for (mut from, mut through) in spans {
             loop {
+                let Some(limit) = NonZeroUsize::new(unexamined.min(read_entries.get())) else {
+                    return Ok(End::Limit(examined));
+                };
                 let range = ArchiveRange {
                     from,
                     through,
@@ -231,6 +241,8 @@ impl<T: ArchiveReads, V> Source<'_, T, V> {
                     )
                     .await
                     .map_err(storage_error)?;
+                unexamined = unexamined.saturating_sub(stored.read_len());
+                examined = stored.resume_after().map(|last| last.id);
                 for (header, record) in stored.iter() {
                     let (meta, payload) = record
                         .split_at_checked(header.meta_len.into())
@@ -239,7 +251,7 @@ impl<T: ArchiveReads, V> Source<'_, T, V> {
                         continue;
                     }
                     if !page.add(header.id, meta, payload, self.render).await? {
-                        return Ok(false);
+                        return Ok(End::Full);
                     }
                 }
                 if stored.is_complete() {
@@ -247,7 +259,7 @@ impl<T: ArchiveReads, V> Source<'_, T, V> {
                 }
                 // Without a filter on the read entries, the limits of the read are those of the page.
                 let Some(last) = stored.resume_after().filter(|_| full.is_some()) else {
-                    return Ok(false);
+                    return Ok(End::Full);
                 };
                 // The range has another entry beyond this one, so it does not become empty.
                 match self.order {
@@ -256,7 +268,7 @@ impl<T: ArchiveReads, V> Source<'_, T, V> {
                 }
             }
         }
-        Ok(true)
+        Ok(End::Complete)
     }
 }
 

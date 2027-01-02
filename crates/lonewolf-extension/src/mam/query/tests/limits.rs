@@ -57,7 +57,7 @@ fn parsed_bytes(document: &str) -> TestResult<usize> {
     Ok(parsed.arena().stats().reserved_bytes)
 }
 
-fn meta(from: &str) -> Vec<u8> {
+pub(super) fn meta(from: &str) -> Vec<u8> {
     let meta = AccountMeta {
         direction: ArchiveDirection::Received,
         kind: MessageType::Chat,
@@ -76,7 +76,7 @@ fn message(from: &str, content: &str) -> String {
 }
 
 impl Archive {
-    fn store_raw<P: AsRef<[u8]>>(
+    pub(super) fn store_raw<P: AsRef<[u8]>>(
         &self,
         entries: impl IntoIterator<Item = (Vec<u8>, P)>,
     ) -> TestResult<Vec<String>> {
@@ -405,7 +405,7 @@ fn an_entry_keeps_its_content_or_fails_when_memory_runs_out() -> TestResult {
             let id = ArchiveId::new(0, 0);
             page.add(id, &meta, document.as_bytes(), &AccountRenderer)
                 .await?;
-            page.finish(true, ArchiveOrder::OldestFirst, false)
+            page.finish(page::End::Complete, ArchiveOrder::OldestFirst, false)
         });
         match answer {
             Ok(answer) => {

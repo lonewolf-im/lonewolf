@@ -9,6 +9,7 @@ use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::StanzaErrorCondition;
 
+use super::limits::meta;
 use super::{Archive, BALCONY, JULIET, ORCHARD, TestResult, element, field, filter, paging};
 use crate::ExtensionFuture;
 use crate::delivery::{BoundResource, DeliveryError, SessionLookup};
@@ -130,6 +131,20 @@ fn only_the_owner_reads_an_archive_at_its_bare_address() -> TestResult {
                 "{kind:?} {requester:?}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_request_examines_fifty_thousand_entries() -> TestResult {
+    let archive = Archive::new()?;
+    let resources = ["romeo@montague.example/last", "romeo@montague.example/next"];
+    let others = std::iter::repeat_n(ORCHARD, 49_999);
+    let entries = others.chain(resources).map(|from| (meta(from), ""));
+    archive.store_raw(entries)?;
+    for (resource, results) in resources.into_iter().zip([1, 0]) {
+        let content = filter(&field("with", &[resource]));
+        assert_eq!(archive.own(Kind::Query, &query(&content))?, Ok(results));
     }
     Ok(())
 }

@@ -314,6 +314,7 @@ fn scope<'a, A: ChunkAllocator>(request: &IqRequest<'a, A>) -> Result<Scope<'a>,
         oldest: 0,
         with_allowed: true,
         groupchat_field: true,
+        max_examined: query::MAX_EXAMINED_ENTRIES,
     })
 }
 

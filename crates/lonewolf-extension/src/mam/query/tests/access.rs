@@ -150,6 +150,26 @@ fn a_request_examines_fifty_thousand_entries() -> TestResult {
 }
 
 #[test]
+fn a_request_reads_sixteen_mebibytes() -> TestResult {
+    let archive = Archive::new()?;
+    let [last, next] = ["romeo@montague.example/last", "romeo@montague.example/next"];
+    let mut sizes = [262_144; 66];
+    sizes[0] -= 1;
+    let senders = std::iter::repeat_n(ORCHARD, 64).chain([last, next]);
+    let ids = archive.store_raw(senders.zip(sizes).map(|(from, size)| {
+        let meta = meta(from);
+        let payload = vec![b'x'; size - meta.len()];
+        (meta, payload)
+    }))?;
+    let second = paging(&format!("<after>{}</after>", ids[0]));
+    for (position, from, results) in [("", last, 1), (&second, last, 1), (&second, next, 0)] {
+        let content = filter(&field("with", &[from])) + position;
+        assert_eq!(archive.own(Kind::Query, &query(&content))?, Ok(results));
+    }
+    Ok(())
+}
+
+#[test]
 fn each_request_counts_its_kind_and_outcome() -> TestResult {
     use StanzaErrorCondition::{
         BadRequest, FeatureNotImplemented, Forbidden, ItemNotFound, PolicyViolation,

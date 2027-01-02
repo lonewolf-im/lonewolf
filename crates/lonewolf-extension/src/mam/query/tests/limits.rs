@@ -25,7 +25,7 @@ use crate::mam::entry::{AccountMeta, AccountRenderer, MAX_PAYLOAD_BYTES};
 use crate::mam::query::page::{self, MAX_RESULT_BYTES, readable};
 use crate::mam::tests::key;
 
-const PAYLOAD_LIMIT: usize = 262_144;
+pub(super) const PAYLOAD_LIMIT: usize = 262_144;
 /// Where the message begins inside a result.
 const FORWARDED: &str = "Z\"/>";
 

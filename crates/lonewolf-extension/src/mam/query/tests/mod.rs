@@ -19,7 +19,7 @@ use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{Parsed, ParserConfig, parse_element};
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, rsm};
 
-use super::{Answer, MAX_EXAMINED_ENTRIES, NAMESPACE, Scope, metadata, parse, run};
+use super::{Answer, NAMESPACE, SCAN_LIMIT, ScanLimit, Scope, metadata, parse, run};
 use crate::archive::ArchiveId;
 use crate::delivery::HandlerError;
 use crate::mam::entry::AccountRenderer;
@@ -128,14 +128,14 @@ struct Allowed {
     oldest: u64,
     with: bool,
     groupchat_field: bool,
-    examined: NonZeroUsize,
+    scan_limit: ScanLimit,
 }
 
 const EVERYTHING: Allowed = Allowed {
     oldest: 0,
     with: true,
     groupchat_field: true,
-    examined: MAX_EXAMINED_ENTRIES,
+    scan_limit: SCAN_LIMIT,
 };
 
 struct Archive {
@@ -210,7 +210,7 @@ impl Archive {
             oldest: allowed.oldest,
             with_allowed: allowed.with,
             groupchat_field: allowed.groupchat_field,
-            max_examined: allowed.examined,
+            scan_limit: allowed.scan_limit,
         };
         let requester = requester.resolve(&addresses)?;
         let mut response = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
@@ -256,7 +256,7 @@ impl Archive {
             oldest,
             with_allowed: true,
             groupchat_field: true,
-            max_examined: MAX_EXAMINED_ENTRIES,
+            scan_limit: SCAN_LIMIT,
         };
         let mut response = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
         let element = block_on(async {

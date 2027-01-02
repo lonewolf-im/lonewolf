@@ -35,7 +35,17 @@ const MAX_QUERY_ID_BYTES: usize = 1_024;
 /// How many entries one read takes when most of them can fail the filter. Their metadata has no other limit.
 const SCAN_ENTRIES: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 /// Bounds the time of one query, because the messages of the account wait for it.
-pub(crate) const MAX_EXAMINED_ENTRIES: NonZeroUsize = NonZeroUsize::new(50_000).unwrap();
+pub(crate) const SCAN_LIMIT: ScanLimit = ScanLimit {
+    entries: NonZeroUsize::new(50_000).unwrap(),
+    bytes: NonZeroUsize::new(16_777_216).unwrap(),
+};
+
+/// How much one query may read, whether it matches or not. The last read can pass the bytes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScanLimit {
+    pub(crate) entries: NonZeroUsize,
+    pub(crate) bytes: NonZeroUsize,
+}
 
 pub(crate) struct Scope<'a> {
     /// The bare JID of the archive, which is also its name in storage.
@@ -46,8 +56,7 @@ pub(crate) struct Scope<'a> {
     pub(crate) with_allowed: bool,
     /// Whether the archive knows the `include-groupchat` field. Otherwise it is an unknown field.
     pub(crate) groupchat_field: bool,
-    /// How many entries one query may read, whether they match or not.
-    pub(crate) max_examined: NonZeroUsize,
+    pub(crate) scan_limit: ScanLimit,
 }
 
 /// Turns one stored entry into the message inside `<forwarded/>`.
@@ -109,7 +118,7 @@ where
         archive: scope.archive.as_str(),
         with: query.with,
         order,
-        max_examined: scope.max_examined,
+        scan_limit: scope.scan_limit,
         render,
     };
     let end = match range {
@@ -194,12 +203,12 @@ struct Source<'a, T, V> {
     archive: &'a str,
     with: Option<JidRef<'a>>,
     order: ArchiveOrder,
-    max_examined: NonZeroUsize,
+    scan_limit: ScanLimit,
     render: &'a V,
 }
 
 impl<T: ArchiveReads, V> Source<'_, T, V> {
-    /// Adds the matching entries of `spans` until the page or the number of examined entries is full.
+    /// Adds the matching entries of `spans` until the page is full or the query has examined enough.
     async fn fill<A: ChunkAllocator>(
         &self,
         page: &mut Page<'_, A>,
@@ -218,11 +227,15 @@ impl<T: ArchiveReads, V> Source<'_, T, V> {
             None => NonZeroUsize::new(page.limit()).unwrap_or(NonZeroUsize::MIN),
         };
         let mut stored = ArchivePage::default();
-        let (mut unexamined, mut examined) = (self.max_examined.get(), None);
+        let (mut entries, mut bytes) = (self.scan_limit.entries.get(), self.scan_limit.bytes.get());
+        let mut last_examined = None;
         for (mut from, mut through) in spans {
             loop {
-                let Some(limit) = NonZeroUsize::new(unexamined.min(read_entries.get())) else {
-                    return Ok(End::Limit(examined));
+                let (Some(limit), Some(max_bytes)) = (
+                    NonZeroUsize::new(entries.min(read_entries.get())),
+                    NonZeroUsize::new(bytes.min(REPLAY_PAGE_BYTES.get())),
+                ) else {
+                    return Ok(End::Limit(last_examined));
                 };
                 let range = ArchiveRange {
                     from,
@@ -231,18 +244,12 @@ impl<T: ArchiveReads, V> Source<'_, T, V> {
                 };
                 stored = self
                     .reads
-                    .archive_page(
-                        self.archive,
-                        range,
-                        self.order,
-                        limit,
-                        REPLAY_PAGE_BYTES,
-                        stored,
-                    )
+                    .archive_page(self.archive, range, self.order, limit, max_bytes, stored)
                     .await
                     .map_err(storage_error)?;
-                unexamined = unexamined.saturating_sub(stored.read_len());
-                examined = stored.resume_after().map(|last| last.id);
+                entries = entries.saturating_sub(stored.read_len());
+                bytes = bytes.saturating_sub(stored.byte_len());
+                last_examined = stored.resume_after().map(|last| last.id);
                 for (header, record) in stored.iter() {
                     let (meta, payload) = record
                         .split_at_checked(header.meta_len.into())

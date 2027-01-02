@@ -2,16 +2,30 @@
 
 use std::num::NonZeroUsize;
 
+use super::limits::{PAYLOAD_LIMIT, meta};
 use super::{
     Allowed, Archive, EVERYTHING, JULIET, Page, START, TestResult, chat, field, filter, paging,
     texts,
 };
 use crate::archive::ArchiveId;
-use crate::mam::query::SCAN_ENTRIES;
+use crate::mam::query::{SCAN_ENTRIES, SCAN_LIMIT, ScanLimit};
 
 fn examining(entries: usize) -> TestResult<Allowed> {
     Ok(Allowed {
-        examined: NonZeroUsize::new(entries).ok_or("zero")?,
+        scan_limit: ScanLimit {
+            entries: NonZeroUsize::new(entries).ok_or("zero")?,
+            ..SCAN_LIMIT
+        },
+        ..EVERYTHING
+    })
+}
+
+fn reading(bytes: usize) -> TestResult<Allowed> {
+    Ok(Allowed {
+        scan_limit: ScanLimit {
+            bytes: NonZeroUsize::new(bytes).ok_or("zero")?,
+            ..SCAN_LIMIT
+        },
         ..EVERYTHING
     })
 }
@@ -20,12 +34,18 @@ fn from(resource: &str) -> String {
     format!("romeo@montague.example/{resource}")
 }
 
-/// Stores one message from each resource of Romeo.
+/// Stores one message from each resource of Romeo, with four different sizes.
 fn store(archive: &Archive, resources: &[&str]) -> TestResult<Vec<String>> {
-    let messages = resources
-        .iter()
-        .zip(0..)
-        .map(|(resource, index)| ((START + index) * 1_000, chat(&from(resource), JULIET, "Hi")));
+    let bodies = [1, 400, 30, 1_000].map(|bytes| "x".repeat(bytes));
+    let messages =
+        resources
+            .iter()
+            .zip(bodies.iter().cycle())
+            .zip(0..)
+            .map(|((resource, body), index)| {
+                let message = chat(&from(resource), JULIET, body);
+                ((START + index) * 1_000, message)
+            });
     Ok(texts(&archive.store(messages)?))
 }
 
@@ -121,6 +141,66 @@ fn the_limit_counts_over_several_reads() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_page_ends_with_the_entry_that_reaches_the_bytes() -> TestResult {
+    let archive = Archive::new()?;
+    let (meta, payload) = (meta(&from("orchard")), [b'x'; 2_000]);
+    let size = meta.len() + payload.len();
+    let ids = archive.store_raw(vec![(meta, payload); 9])?;
+    let with = field("with", &[&from("street")]);
+    let form = filter(&with);
+    let named = filter(&(with + &every(&ids)));
+    for (bytes, examined) in [
+        (1, 1),
+        (size, 1),
+        (size + 1, 2),
+        (4 * size - 1, 4),
+        (4 * size, 4),
+        (8 * size, 8),
+    ] {
+        for (position, end) in [("", examined - 1), ("<before/>", ids.len() - examined)] {
+            for query in [&form, &named] {
+                let content = format!("{query}{}", paging(position));
+                let page = read(&archive, reading(bytes)?, &content)?;
+                assert_eq!(page.first.as_ref(), Some(&ids[end]), "{bytes} {position}");
+                assert_eq!(page.last, page.first);
+                assert!(!page.complete, "{bytes} {position}");
+            }
+        }
+    }
+    let page = read(&archive, reading(9 * size)?, &form)?;
+    assert_eq!(page.first, None);
+    assert!(page.complete);
+    Ok(())
+}
+
+#[test]
+fn one_read_takes_at_most_262144_bytes_of_content() -> TestResult {
+    let archive = Archive::new()?;
+    let (meta, payload) = (meta(&from(&"x".repeat(500))), [b'x'; PAYLOAD_LIMIT / 64]);
+    let bytes = 2 * 64 * (meta.len() + payload.len());
+    let ids = archive.store_raw(vec![(meta, payload); 160])?;
+    let form = filter(&field("with", &[&from("street")]));
+    let page = read(&archive, reading(bytes)?, &form)?;
+    assert_eq!(page.last.as_ref(), Some(&ids[127]));
+    Ok(())
+}
+
+#[test]
+fn the_bytes_include_the_metadata() -> TestResult {
+    let archive = Archive::new()?;
+    let meta = meta(&from("orchard"));
+    let bytes = SCAN_ENTRIES.get() * meta.len();
+    let ids = archive.store_raw(vec![(meta, ""); 3 * SCAN_ENTRIES.get()])?;
+    let form = filter(&field("with", &[&from("street")]));
+    for (bytes, reads) in [(bytes, 1), (bytes + 1, 2)] {
+        let page = read(&archive, reading(bytes)?, &form)?;
+        let end = reads * SCAN_ENTRIES.get() - 1;
+        assert_eq!(page.last.as_ref(), Some(&ids[end]), "{bytes}");
+    }
+    Ok(())
+}
+
 /// Pages from one end of the archive to the other, and returns the results in archive order.
 fn walk(
     archive: &Archive,
@@ -176,24 +256,26 @@ fn paging_past_the_limit_returns_every_match_once() -> TestResult {
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         let with = field("with", &[&from(resource)]);
-        for (examined, max, fields, flip) in [
-            (1, 50, with.clone(), ""),
-            (2, 1, with.clone(), "<flip-page/>"),
-            (4, 50, with.clone(), "<flip-page/>"),
-            (4, 2, with.clone(), ""),
-            (5, 2, format!("{with}{}", every(&ids)), ""),
-            (23, 50, with, ""),
+        let named = format!("{with}{}", every(&ids));
+        for (allowed, max, fields, flip) in [
+            (examining(1)?, 50, &with, ""),
+            (examining(2)?, 1, &with, "<flip-page/>"),
+            (examining(4)?, 50, &with, "<flip-page/>"),
+            (examining(4)?, 2, &with, ""),
+            (examining(5)?, 2, &named, ""),
+            (examining(23)?, 50, &with, ""),
+            (reading(1)?, 50, &with, ""),
+            (reading(1)?, 50, &named, "<flip-page/>"),
+            (reading(900)?, 50, &with, "<flip-page/>"),
+            (reading(900)?, 50, &named, ""),
+            (reading(2_000)?, 2, &with, ""),
+            (reading(2_000)?, 2, &named, ""),
         ] {
-            let query = format!("{}{flip}", filter(&fields));
+            let query = format!("{}{flip}", filter(fields));
             for backward in [false, true] {
-                let seen = walk(
-                    &archive,
-                    &ids,
-                    examining(examined)?,
-                    (&query, max),
-                    backward,
-                )?;
-                assert_eq!(seen, expected, "{resource} {examined} {max} {backward}");
+                let seen = walk(&archive, &ids, allowed, (&query, max), backward)?;
+                let case = (resource, allowed.scan_limit, max, backward);
+                assert_eq!(seen, expected, "{case:?}");
             }
         }
     }

@@ -8,7 +8,7 @@ mod parse;
 mod tests;
 
 use std::num::NonZeroUsize;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lonewolf_storage::archive::{
     ArchiveError, ArchiveOrder, ArchivePage, ArchiveRange, ArchiveReads,
@@ -34,18 +34,10 @@ const MAX_IDS: usize = 100;
 const MAX_QUERY_ID_BYTES: usize = 1_024;
 /// How many entries one read takes when most of them can fail the filter. Their metadata has no other limit.
 const SCAN_ENTRIES: NonZeroUsize = NonZeroUsize::new(256).unwrap();
-/// Bounds the time of one query, because the messages of the account wait for it.
-pub(crate) const SCAN_LIMIT: ScanLimit = ScanLimit {
-    entries: NonZeroUsize::new(50_000).unwrap(),
-    bytes: NonZeroUsize::new(16_777_216).unwrap(),
-};
-
-/// How much one query may read, whether it matches or not. The last read can pass the bytes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ScanLimit {
-    pub(crate) entries: NonZeroUsize,
-    pub(crate) bytes: NonZeroUsize,
-}
+/// Bounds the work of one query, because the messages of the account wait for it.
+pub(crate) const MAX_EXAMINED_ENTRIES: NonZeroUsize = NonZeroUsize::new(50_000).unwrap();
+/// Bounds the time of one query where the disk is slow or the entries are long.
+pub(crate) const QUERY_TIME: Duration = Duration::from_millis(50);
 
 pub(crate) struct Scope<'a> {
     /// The bare JID of the archive, which is also its name in storage.
@@ -56,7 +48,10 @@ pub(crate) struct Scope<'a> {
     pub(crate) with_allowed: bool,
     /// Whether the archive knows the `include-groupchat` field. Otherwise it is an unknown field.
     pub(crate) groupchat_field: bool,
-    pub(crate) scan_limit: ScanLimit,
+    /// How many entries one query may read, whether they match or not.
+    pub(crate) max_examined: NonZeroUsize,
+    /// No read of entries starts after this time, except the first one.
+    pub(crate) deadline: Instant,
 }
 
 /// Turns one stored entry into the message inside `<forwarded/>`.
@@ -118,20 +113,24 @@ where
         archive: scope.archive.as_str(),
         with: query.with,
         order,
-        scan_limit: scope.scan_limit,
+        max_examined: scope.max_examined,
+        deadline: scope.deadline,
         render,
     };
     let end = match range {
         None => End::Complete,
-        Some(range) if query.ids.is_empty() => source.fill(&mut page, [range]).await?,
+        Some(range) if query.ids.is_empty() => source.fill(&mut page, [(range, None)]).await?,
         Some((from, through)) => {
-            ids.retain(|position| (from..=through).contains(position));
+            ids.retain(|id| (from..=through).contains(&id.position()));
             ids.sort_unstable();
             ids.dedup();
             if order == ArchiveOrder::NewestFirst {
                 ids.reverse();
             }
-            let spans = ids.into_iter().map(|position| (position, position));
+            let spans = ids.into_iter().map(|id| {
+                let position = id.position();
+                ((position, position), Some(id))
+            });
             source.fill(&mut page, spans).await?
         }
     };
@@ -153,10 +152,11 @@ async fn range<T: ArchiveReads>(
     // `None` stands for the time before every position, and sorts there.
     let mut through = query.end.map_or(Some(u64::MAX), last_position);
     for id in [query.after_id, after].into_iter().flatten() {
-        from = from.max(known(reads, scope, id).await? + 1);
+        from = from.max(known(reads, scope, id).await?.position() + 1);
     }
     for id in [query.before_id, before].into_iter().flatten() {
-        through = through.min(known(reads, scope, id).await?.checked_sub(1));
+        let position = known(reads, scope, id).await?.position();
+        through = through.min(position.checked_sub(1));
     }
     Ok(through.map(|through| (from, through)))
 }
@@ -176,12 +176,12 @@ fn last_position(end: SystemTime) -> Option<u64> {
     ))
 }
 
-/// The position of the entry that `id` names, or `item-not-found`.
+/// The parsed `id`, or `item-not-found` when it names no entry.
 async fn known<T: ArchiveReads>(
     reads: &T,
     scope: &Scope<'_>,
     id: &str,
-) -> Result<u64, HandlerError> {
+) -> Result<ArchiveId, HandlerError> {
     let missing = StanzaErrorCondition::ItemNotFound;
     let id = id.parse::<ArchiveId>().map_err(|_| missing)?;
     if id.position() < scope.oldest {
@@ -193,7 +193,7 @@ async fn known<T: ArchiveReads>(
         .await
         .map_err(storage_error)?;
     match found {
-        Some((first, _)) if first == id => Ok(id.position()),
+        Some((first, _)) if first == id => Ok(id),
         _ => Err(missing.into()),
     }
 }
@@ -203,16 +203,19 @@ struct Source<'a, T, V> {
     archive: &'a str,
     with: Option<JidRef<'a>>,
     order: ArchiveOrder,
-    scan_limit: ScanLimit,
+    max_examined: NonZeroUsize,
+    deadline: Instant,
     render: &'a V,
 }
 
 impl<T: ArchiveReads, V> Source<'_, T, V> {
     /// Adds the matching entries of `spans` until the page is full or the query has examined enough.
+    ///
+    /// A span of one entry comes with its ID.
     async fn fill<A: ChunkAllocator>(
         &self,
         page: &mut Page<'_, A>,
-        spans: impl IntoIterator<Item = Span>,
+        spans: impl IntoIterator<Item = (Span, Option<ArchiveId>)>,
     ) -> Result<End, HandlerError>
     where
         V: Render<A>,
@@ -227,15 +230,13 @@ impl<T: ArchiveReads, V> Source<'_, T, V> {
             None => NonZeroUsize::new(page.limit()).unwrap_or(NonZeroUsize::MIN),
         };
         let mut stored = ArchivePage::default();
-        let (mut entries, mut bytes) = (self.scan_limit.entries.get(), self.scan_limit.bytes.get());
-        let mut last_examined = None;
-        for (mut from, mut through) in spans {
+        let (mut unexamined, mut examined) = (self.max_examined.get(), None);
+        for ((mut from, mut through), id) in spans {
             loop {
-                let (Some(limit), Some(max_bytes)) = (
-                    NonZeroUsize::new(entries.min(read_entries.get())),
-                    NonZeroUsize::new(bytes.min(REPLAY_PAGE_BYTES.get())),
-                ) else {
-                    return Ok(End::Limit(last_examined));
+                let in_time = examined.is_none() || Instant::now() < self.deadline;
+                let limit = NonZeroUsize::new(unexamined.min(read_entries.get()));
+                let Some(limit) = limit.filter(|_| in_time) else {
+                    return Ok(End::Limit(examined));
                 };
                 let range = ArchiveRange {
                     from,
@@ -244,12 +245,19 @@ impl<T: ArchiveReads, V> Source<'_, T, V> {
                 };
                 stored = self
                     .reads
-                    .archive_page(self.archive, range, self.order, limit, max_bytes, stored)
+                    .archive_page(
+                        self.archive,
+                        range,
+                        self.order,
+                        limit,
+                        REPLAY_PAGE_BYTES,
+                        stored,
+                    )
                     .await
                     .map_err(storage_error)?;
-                entries = entries.saturating_sub(stored.read_len());
-                bytes = bytes.saturating_sub(stored.byte_len());
-                last_examined = stored.resume_after().map(|last| last.id);
+                unexamined = unexamined.saturating_sub(stored.read_len());
+                // The read finds nothing when the entry of an ID has another peer.
+                examined = stored.resume_after().map(|last| last.id).or(id);
                 for (header, record) in stored.iter() {
                     let (meta, payload) = record
                         .split_at_checked(header.meta_len.into())

@@ -159,7 +159,7 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 - Users cannot choose what is archived, except with the hints of [XEP-0334](#xep-0334) on each message. `mam.max_archive_bytes` limits an archive, and the oldest messages are removed first.
 - A page has 50 messages unless the client asks for another number, and never more than 100. It ends earlier when its messages are large, so a client must not take a short page for the last one.
 - Results carry no count and no position.
-- A query for a full address examines at most 50,000 messages or about 16 MiB, so a page can end without a match before the archive does. Its `<first/>` and `<last/>` are then the last message examined, which XEP-0059 does not foresee, and the client can go on from there.
+- A query stops after 50,000 messages or about 50 ms, so a page can end without a match before the archive does. Its `<first/>` and `<last/>` are then the last message examined, which XEP-0059 does not foresee, and the client can go on from there.
 - A message that nests too deeply or takes too much memory is returned without its content, so that the client can go on with the next one. Only unusual messages reach these limits.
 - A `queryid` can have 1,024 bytes, and the `ids` field 100 values.
 

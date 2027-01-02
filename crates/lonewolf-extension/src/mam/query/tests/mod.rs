@@ -10,6 +10,7 @@ mod refusals;
 
 use std::error::Error;
 use std::num::NonZeroUsize;
+use std::time::{Duration, Instant};
 
 use futures_executor::block_on;
 use lonewolf_storage::Storage;
@@ -19,7 +20,7 @@ use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{Parsed, ParserConfig, parse_element};
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, rsm};
 
-use super::{Answer, NAMESPACE, SCAN_LIMIT, ScanLimit, Scope, metadata, parse, run};
+use super::{Answer, MAX_EXAMINED_ENTRIES, NAMESPACE, Scope, metadata, parse, run};
 use crate::archive::ArchiveId;
 use crate::delivery::HandlerError;
 use crate::mam::entry::AccountRenderer;
@@ -128,14 +129,19 @@ struct Allowed {
     oldest: u64,
     with: bool,
     groupchat_field: bool,
-    scan_limit: ScanLimit,
+    examined: NonZeroUsize,
+    time: Duration,
 }
+
+/// Longer than any test, so that a slow machine does not end a page earlier.
+const NO_HURRY: Duration = Duration::from_secs(3_600);
 
 const EVERYTHING: Allowed = Allowed {
     oldest: 0,
     with: true,
     groupchat_field: true,
-    scan_limit: SCAN_LIMIT,
+    examined: MAX_EXAMINED_ENTRIES,
+    time: NO_HURRY,
 };
 
 struct Archive {
@@ -210,7 +216,8 @@ impl Archive {
             oldest: allowed.oldest,
             with_allowed: allowed.with,
             groupchat_field: allowed.groupchat_field,
-            scan_limit: allowed.scan_limit,
+            max_examined: allowed.examined,
+            deadline: Instant::now() + allowed.time,
         };
         let requester = requester.resolve(&addresses)?;
         let mut response = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
@@ -256,7 +263,8 @@ impl Archive {
             oldest,
             with_allowed: true,
             groupchat_field: true,
-            scan_limit: SCAN_LIMIT,
+            max_examined: MAX_EXAMINED_ENTRIES,
+            deadline: Instant::now(),
         };
         let mut response = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
         let element = block_on(async {

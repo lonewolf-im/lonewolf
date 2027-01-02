@@ -10,6 +10,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
@@ -111,6 +112,7 @@ impl<A: ChunkAllocator + Clone, S: Storage> ExtensionFactory<A, S> for MamFactor
 pub struct Mam {
     limits: BTreeMap<Box<str>, MamLimits>,
     metrics: Arc<MamMetrics>,
+    query_time: Duration,
 }
 
 impl Mam {
@@ -119,7 +121,32 @@ impl Mam {
         Self {
             limits,
             metrics: Arc::default(),
+            query_time: query::QUERY_TIME,
         }
+    }
+
+    /// The whole archive of the target account, which only its owner may read.
+    fn scope<'a, A: ChunkAllocator>(
+        &self,
+        request: &IqRequest<'a, A>,
+    ) -> Result<Scope<'a>, HandlerError> {
+        let deadline = Instant::now() + self.query_time;
+        if request
+            .requester
+            .is_some_and(|requester| requester != Requester::Owner)
+            || request.target != request.sender.bare()
+            || request.sender.is_bare()
+        {
+            return Err(StanzaErrorCondition::Forbidden.into());
+        }
+        Ok(Scope {
+            archive: request.target,
+            oldest: 0,
+            with_allowed: true,
+            groupchat_field: true,
+            max_examined: query::MAX_EXAMINED_ENTRIES,
+            deadline,
+        })
     }
 
     fn record(&self, owner: &AccountKey, outcome: Outcome) {
@@ -247,7 +274,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Mam {
                 QueryKind::Form
             };
             let answer = async {
-                let scope = scope(&request)?;
+                let scope = self.scope(&request)?;
                 match kind {
                     QueryKind::Metadata => query::metadata(transaction, &scope, response).await,
                     _ => query::form(scope.groupchat_field, response)
@@ -272,7 +299,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Mam {
             // A request that does not parse counts as a page.
             let mut kind = QueryKind::Page;
             let answer = async {
-                let scope = scope(&request)?;
+                let scope = self.scope(&request)?;
                 let mut names = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())
                     .map_err(|_| StanzaErrorCondition::InternalServerError)?;
                 let query = query::parse(&request.payload, &mut names)?;
@@ -297,25 +324,6 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Mam {
             Ok(IqReply::new(Some(answer.fin), Effects::none()).with_results(answer.results))
         })
     }
-}
-
-/// The whole archive of the target account, which only its owner may read.
-fn scope<'a, A: ChunkAllocator>(request: &IqRequest<'a, A>) -> Result<Scope<'a>, HandlerError> {
-    if request
-        .requester
-        .is_some_and(|requester| requester != Requester::Owner)
-        || request.target != request.sender.bare()
-        || request.sender.is_bare()
-    {
-        return Err(StanzaErrorCondition::Forbidden.into());
-    }
-    Ok(Scope {
-        archive: request.target,
-        oldest: 0,
-        with_allowed: true,
-        groupchat_field: true,
-        scan_limit: query::SCAN_LIMIT,
-    })
 }
 
 impl<A: ChunkAllocator + Clone> ArchiveHandler<A> for Mam {

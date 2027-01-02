@@ -17,7 +17,7 @@ fn filter(var: &str, value: &str) -> String {
 }
 
 /// Receives the results of one query up to its reply, which must be a success.
-fn answer(client: &mut Client, id: &str) -> TestResult<(Vec<Element>, Element)> {
+pub(super) fn answer(client: &mut Client, id: &str) -> TestResult<(Vec<Element>, Element)> {
     let mut results = Vec::new();
     loop {
         let stanza = client.receive()?;
@@ -38,7 +38,7 @@ fn result_id(message: &Element) -> TestResult<&str> {
     Ok(result.attribute("id").ok_or("no ID")?)
 }
 
-fn result_ids(results: &[Element]) -> TestResult<Vec<&str>> {
+pub(super) fn result_ids(results: &[Element]) -> TestResult<Vec<&str>> {
     results.iter().map(result_id).collect()
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use lonewolf_storage::Storage;
 use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator};
@@ -122,6 +123,20 @@ impl<'r, A: ChunkAllocator, S: Storage> Slots<'r, A, S> {
             return Err(RegistrationError::DuplicateArchiveHandler);
         }
         self.registry.archive = Some(handler);
+        Ok(())
+    }
+
+    /// Sets how long the archives of `domain` keep an entry. A domain can be registered once.
+    pub fn archive_retention(
+        &mut self,
+        domain: &str,
+        retention: Duration,
+    ) -> Result<(), RegistrationError> {
+        let times = &mut self.registry.archive_retention;
+        if times.iter().any(|(registered, _)| registered == domain) {
+            return Err(RegistrationError::DuplicateArchiveRetention(domain.into()));
+        }
+        times.push((domain.into(), retention));
         Ok(())
     }
 

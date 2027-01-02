@@ -17,6 +17,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
@@ -203,6 +204,7 @@ pub enum RegistrationError {
     },
     DuplicateMessageHandler,
     DuplicateArchiveHandler,
+    DuplicateArchiveRetention(String),
     DuplicateAccountNodes,
     InvalidServiceDomain(String),
     DuplicateService(String),
@@ -244,6 +246,10 @@ impl fmt::Display for RegistrationError {
             ),
             Self::DuplicateMessageHandler => formatter.write_str("conflicting message handlers"),
             Self::DuplicateArchiveHandler => formatter.write_str("conflicting archive handlers"),
+            Self::DuplicateArchiveRetention(domain) => write!(
+                formatter,
+                "the retention time of archives on {domain:?} is set twice"
+            ),
             Self::DuplicateAccountNodes => {
                 formatter.write_str("conflicting providers of account nodes")
             }
@@ -289,6 +295,7 @@ pub struct ExtensionRegistry<A: ChunkAllocator, S: Storage> {
     presence: PresenceRegistry<A, S>,
     messages: Option<Arc<dyn MessageHandler<A, S>>>,
     archive: Option<Arc<dyn ArchiveHandler<A>>>,
+    archive_retention: Vec<(String, Duration)>,
     services: Vec<RegisteredHandler<String, dyn ServiceHandler<A, S>>>,
     discovery: Arc<Discovery>,
     account_nodes: AccountNodesSlot<A, S>,
@@ -312,6 +319,7 @@ impl<A: ChunkAllocator, S: Storage> Default for ExtensionRegistry<A, S> {
             presence: PresenceRegistry::default(),
             messages: None,
             archive: None,
+            archive_retention: Vec::new(),
             services: Vec::new(),
             discovery: Arc::new(Discovery::default()),
             account_nodes: AccountNodesSlot::default(),
@@ -340,6 +348,11 @@ impl<A: ChunkAllocator, S: Storage> ExtensionRegistry<A, S> {
 
     pub fn archive(&self) -> Option<&Arc<dyn ArchiveHandler<A>>> {
         self.archive.as_ref()
+    }
+
+    /// How long the archives of each registered domain keep an entry.
+    pub fn archive_retention(&self) -> &[(String, Duration)] {
+        &self.archive_retention
     }
 
     pub fn messages(&self) -> Option<&Arc<dyn MessageHandler<A, S>>> {

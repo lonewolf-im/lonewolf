@@ -9,7 +9,7 @@ mod wipe;
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::UNIX_EPOCH;
 
 use futures_executor::block_on;
@@ -217,6 +217,15 @@ impl Rig {
 pub(super) fn byte_limit(bytes: u64) -> TestResult<BTreeMap<Box<str>, MamLimits>> {
     let limits = MamLimits {
         max_archive_bytes: NonZeroU64::new(bytes).ok_or("limit")?,
+        ..MamLimits::default()
+    };
+    Ok(BTreeMap::from([(LOCAL_DOMAIN.into(), limits)]))
+}
+
+pub(super) fn retention(days: u32) -> TestResult<BTreeMap<Box<str>, MamLimits>> {
+    let limits = MamLimits {
+        retention_days: NonZeroU32::new(days).ok_or("retention")?,
+        ..MamLimits::default()
     };
     Ok(BTreeMap::from([(LOCAL_DOMAIN.into(), limits)]))
 }

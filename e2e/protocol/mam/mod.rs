@@ -2,6 +2,7 @@
 
 mod access;
 mod query;
+mod retention;
 mod s2s;
 
 use std::num::NonZeroUsize;

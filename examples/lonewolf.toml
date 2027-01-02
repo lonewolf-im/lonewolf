@@ -33,7 +33,7 @@
 # Data that they already stored stays in the database.
 # Add mam to let users read their earlier messages on all their devices.
 # It keeps a copy of each user's messages in the database, where they are not encrypted.
-# Removing mam again keeps the copies already stored, but nobody can read them until you add it back.
+# Removing mam again hides the stored copies until you add it back. Copies older than 30 days are deleted for good, even if retention_days was longer.
 # extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking", "pep"]
 
 # Quote domain names that contain dots in TOML table headers.
@@ -66,9 +66,13 @@
 
 # Limit the bytes of messages that each account keeps in its archive. Raise this to keep longer histories.
 # Use a value from 1_048_576 to 1_073_741_824. When an archive is full, each new message removes the oldest ones.
-# Keep mam in this host's extension list when configuring this limit.
+# Keep mam in this host's extension list when configuring these limits.
 # [hosts."example.com".mam]
 # max_archive_bytes = 16_777_216
+# Choose for how many days users can read their messages, from 1 to 3_650. A shorter time keeps less private data here.
+# Lowering it deletes the older messages for good, soon after the next start.
+# The age follows the clock of this machine, so a clock that is ahead deletes messages too early.
+# retention_days = 30
 
 # Increase the vCard write budget for larger profiles, within 1 to 1048576 bytes.
 # The budget counts serialized UTF-8 XML, including materialized

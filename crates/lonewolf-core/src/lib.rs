@@ -36,6 +36,7 @@ use prometheus_client::registry::Registry;
 mod account_deletion;
 mod acme;
 mod admission;
+mod archive_expiry;
 #[cfg(test)]
 mod archive_fixtures;
 mod c2s;
@@ -316,6 +317,13 @@ fn run_internal(
                 server_metrics.registry().register_collector(Box::new(
                     metrics::StanzaPoolCollector::new(Arc::clone(&stanza_pool)),
                 ));
+                let expiry_metrics = metrics::ExpiryMetrics::default();
+                expiry_metrics.register(server_metrics.registry());
+                let retention = enabled_extensions
+                    .values()
+                    .flat_map(|registry| registry.archive_retention())
+                    .cloned()
+                    .collect::<archive_expiry::RetentionTimes>();
                 if let Some(acme) = &acme {
                     server_metrics
                         .registry()
@@ -480,6 +488,7 @@ fn run_internal(
                 let room_storage = storage.clone();
                 let node_router = router_handle.clone();
                 let node_storage = storage.clone();
+                let expiry_storage = storage.clone();
                 serving.c2s = Some(
                     c2s::Listeners::start(
                         &config.c2s,
@@ -541,6 +550,7 @@ fn run_internal(
                         admin,
                         metrics: metrics_server.map(|server| (server, registry)),
                         acme: acme.as_mut(),
+                        expiry: Some((expiry_storage, retention, expiry_metrics)),
                     },
                     &mut serving,
                     &mut shutdown_deadline,
@@ -639,6 +649,11 @@ struct BackgroundServices<'a> {
     admin: Option<lonewolf_admin::Server>,
     metrics: Option<(lonewolf_metrics::MetricsServer, Arc<Registry>)>,
     acme: Option<&'a mut acme::AcmeServices>,
+    expiry: Option<(
+        RedbStorage,
+        archive_expiry::RetentionTimes,
+        metrics::ExpiryMetrics,
+    )>,
 }
 
 async fn run_services<A: ChunkAllocator + Clone>(
@@ -652,7 +667,17 @@ async fn run_services<A: ChunkAllocator + Clone>(
         admin,
         metrics,
         acme,
+        expiry,
     } = background;
+    let (stop_expiry, expiry_stopped) = oneshot::channel::<()>();
+    let expiry_task = expiry.map(|(storage, retention, metrics)| {
+        compio::runtime::spawn(archive_expiry::run(
+            storage,
+            retention,
+            metrics,
+            expiry_stopped.map(drop),
+        ))
+    });
     let readiness = readiness::message(
         serving
             .c2s
@@ -782,6 +807,7 @@ async fn run_services<A: ChunkAllocator + Clone>(
             Either::Right((result, _)) => (result, false),
         }
     };
+    drop(stop_expiry);
     let router_failure = serving.router_failure();
     let deadline = Instant::now() + WORKER_SHUTDOWN_GRACE;
     *shutdown_deadline = Some(deadline);
@@ -823,7 +849,14 @@ async fn run_services<A: ChunkAllocator + Clone>(
                 Ok(())
             }
         };
-        let ((admin, metrics), acme) = join(join(services, metrics), acme).await;
+        let expiry = async {
+            if let Some(task) = expiry_task {
+                // The panic hook has reported a panic of the task.
+                let _ = task.await;
+            }
+        };
+        let (((admin, metrics), acme), ()) =
+            join(join(join(services, metrics), acme), expiry).await;
         outcome.admin = admin;
         outcome.metrics = metrics;
         outcome.acme = acme;

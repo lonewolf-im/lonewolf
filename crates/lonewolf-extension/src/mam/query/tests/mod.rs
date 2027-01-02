@@ -7,6 +7,7 @@ mod filters;
 mod limits;
 mod paging;
 mod refusals;
+mod retention;
 
 use std::error::Error;
 use std::num::NonZeroUsize;

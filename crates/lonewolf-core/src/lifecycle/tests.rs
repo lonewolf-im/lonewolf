@@ -339,6 +339,7 @@ fn services_close_only_when_a_stop_signal_ends_the_server() -> TestResult {
                 admin: None,
                 metrics: None,
                 acme: None,
+                expiry: None,
             };
             let mut deadline = None;
             let joined = run_services(

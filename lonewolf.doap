@@ -386,7 +386,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0313.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.1.3</xmpp:version>
-        <xmpp:note xml:lang="en">Users read the messages that their account sent and received, page by page, and filter them by contact, time and ID. Rooms have no archive, and room messages are not archived. There are no archiving preferences, and results carry no count or position. A message that is too deeply nested or takes too much memory is returned without its content. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Users read the messages that their account sent and received, page by page, and filter them by contact, time and ID. Messages are kept for a limited time and size. Rooms have no archive, and room messages are not archived. There are no archiving preferences, and results carry no count or position. A message that is too deeply nested or takes too much memory is returned without its content. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

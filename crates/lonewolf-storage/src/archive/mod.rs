@@ -6,6 +6,7 @@ use std::fmt;
 use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::str::FromStr;
+use std::time::Instant;
 
 use crate::StorageError;
 use crate::account::AccountKey;
@@ -205,6 +206,23 @@ pub struct ArchiveUsage {
     pub last_position: u64,
 }
 
+/// Ends a call of [`ArchiveWrites::trim_archive`] at the first limit that it reaches, but never before one entry.
+#[derive(Clone, Copy, Debug)]
+pub struct TrimLimits {
+    pub entries: NonZeroUsize,
+    /// Counts an entry as the limit of an archive does. The last entry can go over it.
+    pub bytes: NonZeroU64,
+    /// The call reads no other entry after this time.
+    pub deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArchiveTrim {
+    pub removed: u32,
+    /// False when a limit ended the call, so that entries below the position can be left.
+    pub complete: bool,
+}
+
 #[derive(Debug)]
 pub enum ArchiveError {
     /// An archive name or a peer is empty or over its constant.
@@ -276,13 +294,13 @@ pub trait ArchiveWrites {
         entry: &NewArchiveEntry,
     ) -> impl Future<Output = Result<ArchiveAppend, ArchiveError>> + Send;
 
-    /// Removes the oldest entries whose position is below `before`, at most `max_entries`, and returns how many.
+    /// Removes entries whose position is below `before`, from the oldest one on, until `limits` ends the call.
     fn trim_archive(
         &mut self,
         archive: &str,
         before: u64,
-        max_entries: NonZeroUsize,
-    ) -> impl Future<Output = Result<u32, ArchiveError>> + Send;
+        limits: TrimLimits,
+    ) -> impl Future<Output = Result<ArchiveTrim, ArchiveError>> + Send;
 
     /// Removes the archive and returns how many entries it held.
     ///

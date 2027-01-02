@@ -7,7 +7,7 @@ use std::pin::{Pin, pin};
 use std::sync::mpsc;
 use std::task::Poll;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ::redb::backends::InMemoryBackend;
 use ::redb::{
@@ -23,9 +23,9 @@ use uuid::{Uuid, Variant};
 use super::redb::{DELETED_FLOOR, ENTRIES, PEERS, USAGE};
 use super::{
     ARCHIVE_ENTRY_OVERHEAD_BYTES, ArchiveAppend, ArchiveError, ArchiveGuard, ArchiveId,
-    ArchiveIdError, ArchiveOrder, ArchivePage, ArchiveRange, ArchiveReads, ArchiveUsage,
-    ArchiveWrites, MAX_ARCHIVE_META_BYTES, MAX_ARCHIVE_NAME_BYTES, MAX_ARCHIVE_PEER_BYTES,
-    NewArchiveEntry, StoredArchiveEntry,
+    ArchiveIdError, ArchiveOrder, ArchivePage, ArchiveRange, ArchiveReads, ArchiveTrim,
+    ArchiveUsage, ArchiveWrites, MAX_ARCHIVE_META_BYTES, MAX_ARCHIVE_NAME_BYTES,
+    MAX_ARCHIVE_PEER_BYTES, NewArchiveEntry, StoredArchiveEntry, TrimLimits,
 };
 use crate::account::{AccountError, AccountWrites};
 use crate::metrics::{StoreMetrics, StoreOperation};
@@ -154,10 +154,29 @@ async fn trim(
     before: u64,
     max_entries: usize,
 ) -> TestResult<u32> {
+    let limits = TrimLimits {
+        entries: count(max_entries),
+        ..unlimited()
+    };
+    Ok(trim_within(storage, archive, before, limits).await?.removed)
+}
+
+fn unlimited() -> TrimLimits {
+    TrimLimits {
+        entries: NonZeroUsize::MAX,
+        bytes: NonZeroU64::MAX,
+        deadline: Instant::now() + Duration::from_secs(3_600),
+    }
+}
+
+async fn trim_within(
+    storage: &impl Storage,
+    archive: &str,
+    before: u64,
+    limits: TrimLimits,
+) -> TestResult<ArchiveTrim> {
     write(storage, async |writer| {
-        writer
-            .trim_archive(archive, before, count(max_entries))
-            .await
+        writer.trim_archive(archive, before, limits).await
     })
     .await
 }
@@ -317,6 +336,7 @@ on_each_backend!(
     pages_of_a_peer_hold_only_its_entries,
     bounds_are_the_first_and_the_last_entry_from_a_position,
     trimming_removes_only_the_oldest_entries_below_the_position,
+    trimming_stops_at_each_of_its_limits,
     positions_continue_after_every_entry_is_trimmed,
     clearing_an_archive_leaves_none_of_its_rows,
     positions_continue_above_a_cleared_archive,
@@ -819,6 +839,125 @@ async fn trimming_removes_only_the_oldest_entries_below_the_position(
     Ok(())
 }
 
+async fn trimming_stops_at_each_of_its_limits(storage: impl Backend) -> TestResult {
+    let large = "x".repeat(1_000);
+    let payloads = ["1", &large, "3", &large, "5", "6"];
+    let sizes = payloads
+        .iter()
+        .map(|payload| Ok(size(&entry(ARCHIVE, payload)?)))
+        .collect::<TestResult<Vec<_>>>()?;
+    let first_two = sizes[0] + sizes[1];
+    let before = append_all(&storage, ARCHIVE, &payloads).await?[5].position();
+    let past = Instant::now();
+    for (limits, removed, complete) in [
+        (
+            TrimLimits {
+                entries: NonZeroUsize::MIN,
+                ..unlimited()
+            },
+            1,
+            false,
+        ),
+        (
+            TrimLimits {
+                entries: count(2),
+                ..unlimited()
+            },
+            2,
+            false,
+        ),
+        (
+            TrimLimits {
+                entries: count(5),
+                ..unlimited()
+            },
+            5,
+            false,
+        ),
+        (
+            TrimLimits {
+                entries: count(6),
+                ..unlimited()
+            },
+            5,
+            true,
+        ),
+        (
+            TrimLimits {
+                bytes: NonZeroU64::MIN,
+                ..unlimited()
+            },
+            1,
+            false,
+        ),
+        (
+            TrimLimits {
+                bytes: bytes(sizes[0]),
+                ..unlimited()
+            },
+            1,
+            false,
+        ),
+        (
+            TrimLimits {
+                bytes: bytes(sizes[0] + 1),
+                ..unlimited()
+            },
+            2,
+            false,
+        ),
+        (
+            TrimLimits {
+                bytes: bytes(first_two),
+                ..unlimited()
+            },
+            2,
+            false,
+        ),
+        (
+            TrimLimits {
+                bytes: bytes(first_two + 1),
+                ..unlimited()
+            },
+            3,
+            false,
+        ),
+        (
+            TrimLimits {
+                deadline: past,
+                ..unlimited()
+            },
+            1,
+            false,
+        ),
+        (unlimited(), 5, true),
+    ] {
+        let mut writer = storage.begin_write().await?;
+        let trim = writer.trim_archive(ARCHIVE, before, limits).await?;
+        assert_eq!(trim, ArchiveTrim { removed, complete }, "{limits:?}");
+        let page = page(&writer, ARCHIVE, EVERYTHING, ArchiveOrder::OldestFirst).await?;
+        assert_eq!(
+            self::payloads(&page)?,
+            payloads[removed as usize..],
+            "{limits:?}"
+        );
+    }
+    let trim = trim_within(&storage, ARCHIVE, before, unlimited()).await?;
+    assert_eq!(trim.removed, 5);
+    assert_usage_matches_rows(&storage).await?;
+    let trim = trim_within(&storage, ARCHIVE, before, unlimited()).await?;
+    let nothing = ArchiveTrim {
+        removed: 0,
+        complete: true,
+    };
+    assert_eq!(trim, nothing);
+    assert_eq!(
+        trim_within(&storage, "missing@x", before, unlimited()).await?,
+        nothing
+    );
+    Ok(())
+}
+
 async fn positions_continue_after_every_entry_is_trimmed(storage: impl Backend) -> TestResult {
     let last = append_all(&storage, ARCHIVE, &["1", "2"]).await?[1];
     trim(&storage, ARCHIVE, u64::MAX, usize::MAX).await?;
@@ -1142,7 +1281,7 @@ async fn invalid_names_are_refused_by_every_operation(storage: impl Backend) -> 
         let id = ArchiveId::new(1, 1);
         let refused = [
             is_refused(writer.append_archive_entry(&new).await),
-            is_refused(writer.trim_archive(&name, u64::MAX, MAX).await),
+            is_refused(writer.trim_archive(&name, u64::MAX, unlimited()).await),
             is_refused(writer.clear_archive(&name).await),
             is_refused(writer.archive_entry(&name, id).await),
             is_refused(

@@ -9,7 +9,7 @@ use super::{CachedRead, CachedWrite};
 use crate::account::{Account, AccountError, AccountKey, AccountReads, AccountWrites, NewAccount};
 use crate::archive::{
     ArchiveAppend, ArchiveError, ArchiveId, ArchiveOrder, ArchivePage, ArchiveRange, ArchiveReads,
-    ArchiveUsage, ArchiveWrites, NewArchiveEntry, StoredArchiveEntry,
+    ArchiveTrim, ArchiveUsage, ArchiveWrites, NewArchiveEntry, StoredArchiveEntry, TrimLimits,
 };
 use crate::muc::{MucRoomError, MucRoomReads, MucRoomWrites, StoredMucAffiliation, StoredMucRoom};
 use crate::offline::{
@@ -92,7 +92,7 @@ forward_reads! {
 forward_writes! {
     ArchiveWrites {
         fn append_archive_entry(&mut self, entry: &NewArchiveEntry) -> Result<ArchiveAppend, ArchiveError>;
-        fn trim_archive(&mut self, archive: &str, before: u64, max_entries: NonZeroUsize) -> Result<u32, ArchiveError>;
+        fn trim_archive(&mut self, archive: &str, before: u64, limits: TrimLimits) -> Result<ArchiveTrim, ArchiveError>;
         fn clear_archive(&mut self, archive: &str) -> Result<u64, ArchiveError>;
     }
 }

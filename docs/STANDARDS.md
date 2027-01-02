@@ -156,7 +156,8 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 ### XEP-0313
 
 - Only user accounts have an archive, and only the user can read it. Rooms have none, and room messages are not in the user's archive.
-- Users cannot choose what is archived, except with the hints of [XEP-0334](#xep-0334) on each message. `mam.max_archive_bytes` limits an archive, and the oldest messages are removed first.
+- Users cannot choose what is archived, except with the hints of [XEP-0334](#xep-0334) on each message.
+- `mam.retention_days` limits how long a message can be read, and `mam.max_archive_bytes` how much an archive holds. The oldest messages are removed first.
 - A page has 50 messages unless the client asks for another number, and never more than 100. It ends earlier when its messages are large, so a client must not take a short page for the last one.
 - Results carry no count and no position.
 - A query stops after 50,000 messages or about 50 ms, so a page can end without a match before the archive does. Its `<first/>` and `<last/>` are then the last message examined, which XEP-0059 does not foresee, and the client can go on from there.

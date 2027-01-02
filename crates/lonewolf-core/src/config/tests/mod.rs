@@ -885,10 +885,10 @@ fn reference_configuration_settings_match_documented_defaults() -> TestResult {
             options: BTreeMap::from([
                 (
                     "mam".into(),
-                    toml::Table::from_iter([(
-                        "max_archive_bytes".into(),
-                        toml::Value::Integer(16_777_216),
-                    )]),
+                    toml::Table::from_iter([
+                        ("max_archive_bytes".into(), toml::Value::Integer(16_777_216)),
+                        ("retention_days".into(), toml::Value::Integer(30)),
+                    ]),
                 ),
                 (
                     "muc".into(),

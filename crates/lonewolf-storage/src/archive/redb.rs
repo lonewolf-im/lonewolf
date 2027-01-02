@@ -2,14 +2,15 @@
 
 use std::num::NonZeroUsize;
 use std::ops::Bound;
+use std::time::Instant;
 
 use ::redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
 
 use super::{
     ARCHIVE_ENTRY_OVERHEAD_BYTES, ArchiveAppend, ArchiveEntryHeader, ArchiveError, ArchiveGuard,
-    ArchiveId, ArchiveOrder, ArchivePage, ArchiveRange, ArchiveReads, ArchiveUsage, ArchiveWrites,
-    MAX_ARCHIVE_META_BYTES, MAX_ARCHIVE_NAME_BYTES, MAX_ARCHIVE_PEER_BYTES, MAX_NONCE,
-    MAX_POSITION, NewArchiveEntry, SUB_MS_BITS, StoredArchiveEntry,
+    ArchiveId, ArchiveOrder, ArchivePage, ArchiveRange, ArchiveReads, ArchiveTrim, ArchiveUsage,
+    ArchiveWrites, MAX_ARCHIVE_META_BYTES, MAX_ARCHIVE_NAME_BYTES, MAX_ARCHIVE_PEER_BYTES,
+    MAX_NONCE, MAX_POSITION, NewArchiveEntry, SUB_MS_BITS, StoredArchiveEntry, TrimLimits,
 };
 use crate::account::redb::{ACCOUNTS, decode_account_key};
 use crate::muc::redb::{MUC_ROOMS, room_exists};
@@ -183,8 +184,8 @@ impl ArchiveWrites for RedbBackendWrite {
         &mut self,
         archive: &str,
         before: u64,
-        max_entries: NonZeroUsize,
-    ) -> Result<u32, ArchiveError> {
+        limits: TrimLimits,
+    ) -> Result<ArchiveTrim, ArchiveError> {
         check_archive(archive)?;
         let archive = Box::<str>::from(archive);
         self.run(move |transaction| {
@@ -195,14 +196,23 @@ impl ArchiveWrites for RedbBackendWrite {
                 (guard, Totals::from(row.value()))
             });
             let Some(((service, name), totals)) = stored else {
-                return Ok(0);
+                return Ok(ArchiveTrim {
+                    removed: 0,
+                    complete: true,
+                });
             };
+            let held = totals.bytes;
             let mut rows = ArchiveRows::open(transaction, &archive, totals)?;
-            let removed = rows.remove_oldest(before, max_entries.get(), |_| true)?;
+            let trim = rows.remove_oldest(before, |removed, bytes| {
+                removed == 0
+                    || ((removed as usize) < limits.entries.get()
+                        && held - bytes < limits.bytes.get()
+                        && Instant::now() < limits.deadline)
+            })?;
             usage
                 .insert(&*archive, rows.totals.row((service.as_deref(), &name)))
                 .map_err(storage_error)?;
-            Ok(removed)
+            Ok(trim)
         })
         .await
     }
@@ -321,9 +331,11 @@ impl PreparedAppend {
         let mut rows = ArchiveRows::open(transaction, &self.archive, totals)?;
         let before = rows.totals.bytes;
         let removable = entry.bytes().saturating_add(removal.excess);
-        let evicted = rows.remove_oldest(u64::MAX, usize::MAX, |bytes| {
-            bytes > free && before - bytes < removable
-        })?;
+        let evicted = rows
+            .remove_oldest(u64::MAX, |_, bytes| {
+                bytes > free && before - bytes < removable
+            })?
+            .removed;
         removal.record(before - rows.totals.bytes, entry.bytes());
         let position = rows.append(self.received, &entry, row)?;
         usage
@@ -432,24 +444,24 @@ impl<'a> ArchiveRows<'a> {
         Ok(position)
     }
 
-    /// Removes the oldest entries below `before`, at most `max_entries`, while `is_over` holds for the bytes that are
-    /// left.
+    /// Removes the oldest entries below `before` while `goes_on` holds for the entries removed and the bytes left.
     fn remove_oldest(
         &mut self,
         before: u64,
-        max_entries: usize,
-        is_over: impl Fn(u64) -> bool,
-    ) -> Result<u32, StorageError> {
+        goes_on: impl Fn(u32, u64) -> bool,
+    ) -> Result<ArchiveTrim, StorageError> {
         let mut removed = 0;
         let mut last = None;
+        let mut complete = false;
         let mut oldest = self
             .entries
             .range((self.archive, 0)..(self.archive, before))
-            .map_err(storage_error)?
-            .take(max_entries);
-        while is_over(self.totals.bytes)
-            && let Some(stored) = oldest.next()
-        {
+            .map_err(storage_error)?;
+        while goes_on(removed, self.totals.bytes) {
+            let Some(stored) = oldest.next() else {
+                complete = true;
+                break;
+            };
             let (key, row) = stored.map_err(storage_error)?;
             let (_, position) = key.value();
             let entry = EntryRow::decode(row.value())?;
@@ -471,7 +483,7 @@ impl<'a> ArchiveRows<'a> {
                 .retain_in((self.archive, 0)..=(self.archive, last), |_, _| false)
                 .map_err(storage_error)?;
         }
-        Ok(removed)
+        Ok(ArchiveTrim { removed, complete })
     }
 }
 

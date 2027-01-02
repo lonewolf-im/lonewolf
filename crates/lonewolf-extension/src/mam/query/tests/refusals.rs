@@ -11,7 +11,7 @@ use crate::mam::tests::NURSE;
 use crate::tests::from_stream;
 
 /// A query for each place that can name an entry.
-fn naming(id: &str, known: &str) -> [String; 6] {
+pub(super) fn naming(id: &str, known: &str) -> [String; 6] {
     [
         filter(&field("before-id", &[id])),
         filter(&field("after-id", &[id])),

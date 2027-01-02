@@ -8,7 +8,7 @@ pub(crate) mod select;
 mod tests;
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use serde::Deserialize;
 
 use crate::archive::{
     ArchiveHandler, ArchiveReport, ArchiveRequest, PrepareFuture, PreparedEntry,
-    STANZA_ID_NAMESPACE,
+    STANZA_ID_NAMESPACE, oldest_position,
 };
 use crate::delivery::{DeliveryError, Failure, FailureKind, HandlerError};
 use crate::discovery::DiscoScope;
@@ -44,19 +44,30 @@ pub const STANZA_ID_FEATURE: &str = STANZA_ID_NAMESPACE;
 const DEFAULT_MAX_ARCHIVE_BYTES: NonZeroU64 = NonZeroU64::new(16_777_216).unwrap();
 const MIN_ARCHIVE_BYTES: u64 = 1_048_576;
 const MAX_ARCHIVE_BYTES: u64 = 1_073_741_824;
+const DEFAULT_RETENTION_DAYS: NonZeroU32 = NonZeroU32::new(30).unwrap();
+const MAX_RETENTION_DAYS: u32 = 3_650;
 const QUERY: &str = "query";
 const METADATA: &str = "metadata";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MamLimits {
     pub max_archive_bytes: NonZeroU64,
+    /// Older messages do not exist for a query, and the server removes them later.
+    pub retention_days: NonZeroU32,
 }
 
 impl Default for MamLimits {
     fn default() -> Self {
         Self {
             max_archive_bytes: DEFAULT_MAX_ARCHIVE_BYTES,
+            retention_days: DEFAULT_RETENTION_DAYS,
         }
+    }
+}
+
+impl MamLimits {
+    fn retention(&self) -> Duration {
+        Duration::from_secs(u64::from(self.retention_days.get()) * 86_400)
     }
 }
 
@@ -66,12 +77,18 @@ pub struct MamFactory;
 #[serde(default, deny_unknown_fields)]
 struct MamOptions {
     max_archive_bytes: NonZeroU64,
+    retention_days: NonZeroU32,
 }
 
 impl Default for MamOptions {
     fn default() -> Self {
+        let MamLimits {
+            max_archive_bytes,
+            retention_days,
+        } = MamLimits::default();
         Self {
-            max_archive_bytes: MamLimits::default().max_archive_bytes,
+            max_archive_bytes,
+            retention_days,
         }
     }
 }
@@ -83,8 +100,14 @@ impl MamOptions {
                 "max_archive_bytes must be between {MIN_ARCHIVE_BYTES} and {MAX_ARCHIVE_BYTES}"
             ));
         }
+        if self.retention_days.get() > MAX_RETENTION_DAYS {
+            return Err(format!(
+                "retention_days must be between 1 and {MAX_RETENTION_DAYS}"
+            ));
+        }
         Ok(MamLimits {
             max_archive_bytes: self.max_archive_bytes,
+            retention_days: self.retention_days,
         })
     }
 }
@@ -125,7 +148,11 @@ impl Mam {
         }
     }
 
-    /// The whole archive of the target account, which only its owner may read.
+    fn limits(&self, domain: &str) -> MamLimits {
+        self.limits.get(domain).copied().unwrap_or_default()
+    }
+
+    /// The archive of the target account, which only its owner may read, without the messages that have expired.
     fn scope<'a, A: ChunkAllocator>(
         &self,
         request: &IqRequest<'a, A>,
@@ -139,9 +166,10 @@ impl Mam {
         {
             return Err(StanzaErrorCondition::Forbidden.into());
         }
+        let retention = self.limits(request.target.domainpart()).retention();
         Ok(Scope {
             archive: request.target,
-            oldest: 0,
+            oldest: oldest_position(request.received_at, retention),
             with_allowed: true,
             groupchat_field: true,
             max_examined: query::MAX_EXAMINED_ENTRIES,
@@ -199,12 +227,11 @@ impl Mam {
             id: view.id().map_err(DeliveryError::from)?,
             lang: view.lang().map_err(DeliveryError::from)?,
         };
-        let limits = self.limits.get(request.owner.domain());
         Ok(Some(PreparedEntry {
             peer: request.peer.bare().as_str().into(),
             meta: meta.encode().into(),
             payload: payload.into_bytes().into(),
-            max_bytes: limits.copied().unwrap_or_default().max_archive_bytes,
+            max_bytes: self.limits(request.owner.domain()).max_archive_bytes,
         }))
     }
 }
@@ -222,9 +249,10 @@ impl<A: ChunkAllocator + Clone, S: Storage> Extension<A, S> for Mam {
 
     fn register(
         self: Arc<Self>,
-        _host: &str,
+        host: &str,
         slots: &mut Slots<'_, A, S>,
     ) -> Result<(), RegistrationError> {
+        slots.archive_retention(host, self.limits(host).retention())?;
         for feature in [
             STANZA_ID_FEATURE,
             query::NAMESPACE,

@@ -13,6 +13,7 @@ use tracing_appender::non_blocking::ErrorCounter;
 use crate::BuildInfo;
 
 pub(crate) use acme::AcmeCollector;
+pub(crate) use archive_expiry::{ExpiryMetrics, PassOutcome, RemovalReason};
 pub(crate) use pool::StanzaPoolCollector;
 pub(crate) use storage::StorageCollector;
 
@@ -94,6 +95,7 @@ pub(crate) fn encode_counter<L: EncodeLabelSet>(
 }
 
 mod acme;
+mod archive_expiry;
 mod pool;
 mod storage;
 

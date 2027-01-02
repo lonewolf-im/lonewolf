@@ -816,7 +816,8 @@ mod tests {
     use lonewolf_storage::account::Account;
     use lonewolf_storage::archive::{
         ArchiveAppend, ArchiveError, ArchiveId, ArchiveOrder, ArchivePage, ArchiveRange,
-        ArchiveReads, ArchiveUsage, ArchiveWrites, NewArchiveEntry, StoredArchiveEntry,
+        ArchiveReads, ArchiveTrim, ArchiveUsage, ArchiveWrites, NewArchiveEntry,
+        StoredArchiveEntry, TrimLimits,
     };
     use lonewolf_storage::blocking::{
         BlockChange, BlockDelta, BlockError, BlockingReads, BlockingWrites,
@@ -1405,8 +1406,8 @@ mod tests {
             &mut self,
             _: &str,
             _: u64,
-            _: NonZeroUsize,
-        ) -> Result<u32, ArchiveError> {
+            _: TrimLimits,
+        ) -> Result<ArchiveTrim, ArchiveError> {
             unreachable!()
         }
 

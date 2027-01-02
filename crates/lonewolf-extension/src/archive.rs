@@ -2,7 +2,7 @@
 
 use std::io::Write;
 use std::num::NonZeroU64;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lonewolf_storage::account::AccountKey;
 pub use lonewolf_storage::archive::ArchiveId;
@@ -25,6 +25,15 @@ pub(crate) fn id_text(
 ) -> Result<&str, BuildError> {
     write!(into.as_mut_slice(), "{id}").map_err(|_| BuildError::InvalidText)?;
     std::str::from_utf8(into).map_err(|_| BuildError::InvalidText)
+}
+
+/// The first position at `now` that an archive with this retention time keeps.
+pub fn oldest_position(now: SystemTime, retention: Duration) -> u64 {
+    let oldest = now
+        .checked_sub(retention)
+        .and_then(|oldest| oldest.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    ArchiveId::first_position(u64::try_from(oldest.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,6 +153,28 @@ mod tests {
 
     use super::*;
     use crate::tests::from_stream;
+
+    #[test]
+    fn the_oldest_position_starts_the_millisecond_at_the_end_of_the_retention_time() {
+        let day = Duration::from_secs(86_400);
+        let at = |micros| UNIX_EPOCH + day + Duration::from_micros(micros);
+        for (now, unix_ms) in [
+            (at(0), 0),
+            (at(999), 0),
+            (at(1_000), 1),
+            (at(5_999), 5),
+            (UNIX_EPOCH + day / 2, 0),
+            (UNIX_EPOCH, 0),
+            (UNIX_EPOCH - day, 0),
+        ] {
+            assert_eq!(
+                oldest_position(now, day),
+                ArchiveId::first_position(unix_ms),
+                "{now:?}"
+            );
+        }
+        assert_eq!(oldest_position(UNIX_EPOCH, Duration::MAX), 0);
+    }
 
     #[test]
     fn many_addresses_use_little_memory_and_let_other_tasks_run() -> Result<(), Box<dyn Error>> {

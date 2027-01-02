@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_executor::block_on;
 use lonewolf_storage::account::AccountKey;
@@ -11,7 +11,8 @@ use lonewolf_xmpp::stanza::StanzaErrorCondition;
 
 use super::limits::meta;
 use super::{
-    Archive, BALCONY, JULIET, NO_HURRY, ORCHARD, TestResult, element, field, filter, paging,
+    Archive, BALCONY, JULIET, NAMESPACE, NO_HURRY, ORCHARD, TestResult, element, field, filter,
+    paging,
 };
 use crate::ExtensionFuture;
 use crate::delivery::{BoundResource, DeliveryError, SessionLookup};
@@ -20,7 +21,7 @@ use crate::iq::{IqErrorPayload, IqHandler, IqRequest, Requester};
 use crate::mam::query::SCAN_ENTRIES;
 
 const QUERY: &str = "<query xmlns='urn:xmpp:mam:2'/>";
-const METADATA: &str = "<metadata xmlns='urn:xmpp:mam:2'/>";
+pub(super) const METADATA: &str = "<metadata xmlns='urn:xmpp:mam:2'/>";
 
 struct NoSessions;
 
@@ -34,20 +35,35 @@ impl SessionLookup for NoSessions {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Kind {
+pub(super) enum Kind {
     Get,
     Query,
 }
+
+/// The IDs of the results and the payload of the reply.
+pub(super) type Reply = (Vec<String>, String);
 
 impl Archive {
     /// The number of results, or the condition of the error.
     fn request(
         &self,
         kind: Kind,
-        (sender, target): (&str, &str),
+        addresses: (&str, &str),
         requester: Option<Requester>,
         payload: &str,
     ) -> TestResult<Result<usize, StanzaErrorCondition>> {
+        let reply = self.request_at(UNIX_EPOCH, kind, addresses, requester, payload)?;
+        Ok(reply.map(|(ids, _)| ids.len()))
+    }
+
+    fn request_at(
+        &self,
+        received_at: SystemTime,
+        kind: Kind,
+        (sender, target): (&str, &str),
+        requester: Option<Requester>,
+        payload: &str,
+    ) -> TestResult<Result<Reply, StanzaErrorCondition>> {
         let mut names = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
         let sender = Jid::parse_in(sender, &mut names)?;
         let target = Jid::parse_in(target, &mut names)?;
@@ -60,7 +76,7 @@ impl Archive {
             requester,
             lang: None,
             space: None,
-            received_at: UNIX_EPOCH,
+            received_at,
             payload: payload.value().resolve(payload.arena())?,
         };
         let mut response = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
@@ -73,12 +89,17 @@ impl Archive {
             };
             Ok(match reply {
                 Ok(reply) => {
-                    assert!(reply.payload.is_some());
+                    let mut ids = Vec::new();
                     for result in &reply.results {
-                        let to = result.resolve(&response)?.to()?.ok_or("no recipient")?;
-                        assert_eq!(to.as_str(), BALCONY);
+                        let view = result.resolve(&response)?;
+                        assert_eq!(view.to()?.ok_or("no recipient")?.as_str(), BALCONY);
+                        let result = view.child("result", NAMESPACE)?.ok_or("no result")?;
+                        ids.push(result.attribute("id", "")?.ok_or("no ID")?.to_owned());
                     }
-                    Ok(reply.results.len())
+                    let mut xml = String::new();
+                    let payload = reply.payload.ok_or("no payload")?;
+                    payload.resolve(&response)?.write_xml(&mut xml)?;
+                    Ok((ids, xml))
                 }
                 Err(error) => {
                     assert_eq!(error.payload(), IqErrorPayload::Omit);
@@ -89,15 +110,25 @@ impl Archive {
     }
 
     fn own(&self, kind: Kind, payload: &str) -> TestResult<Result<usize, StanzaErrorCondition>> {
+        let reply = self.own_at(UNIX_EPOCH, kind, payload)?;
+        Ok(reply.map(|(ids, _)| ids.len()))
+    }
+
+    pub(super) fn own_at(
+        &self,
+        received_at: SystemTime,
+        kind: Kind,
+        payload: &str,
+    ) -> TestResult<Result<Reply, StanzaErrorCondition>> {
         let requester = match kind {
             Kind::Get => Some(Requester::Owner),
             Kind::Query => None,
         };
-        self.request(kind, (BALCONY, JULIET), requester, payload)
+        self.request_at(received_at, kind, (BALCONY, JULIET), requester, payload)
     }
 }
 
-fn query(content: &str) -> String {
+pub(super) fn query(content: &str) -> String {
     format!("<query xmlns='urn:xmpp:mam:2'>{content}</query>")
 }
 

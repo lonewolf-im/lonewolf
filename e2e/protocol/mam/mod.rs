@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod access;
+mod query;
 mod s2s;
 
 use std::num::NonZeroUsize;
@@ -13,6 +15,24 @@ use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier};
 
 const HELLO: &str = "<body>Hello</body>";
+const MAM: &str = "urn:xmpp:mam:2";
+
+fn request(id: &str, attributes: &str, content: &str) -> String {
+    format!("<iq type='set' id='{id}'{attributes}><query xmlns='{MAM}'>{content}</query></iq>")
+}
+
+/// The reply to a request `query` for an archive that `from` may not read at `to`.
+fn forbidden(from: &str, to: &str) -> String {
+    const ERRORS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
+    format!(
+        "<iq xmlns='jabber:client' type='error' id='query' from='{to}' to='{from}'><error type='auth'><forbidden xmlns='{ERRORS}'/><text xmlns='{ERRORS}' xml:lang='en'>This operation requires an omitted destination or your authenticated bare JID without a resource.</text></error></iq>"
+    )
+}
+
+fn condition(reply: &Element) -> TestResult<&str> {
+    let error = reply.child("jabber:client", "error")?;
+    Ok(&error.children.first().ok_or("no condition")?.name)
+}
 
 fn accounts(suite: &C2sSuite) -> TestResult {
     suite.create_account("alice", PASSWORD)?;
@@ -149,37 +169,33 @@ fn an_offline_message_is_delivered_with_its_archive_id() -> TestResult {
 }
 
 #[test]
-fn an_account_lists_stanza_ids_and_not_the_archive() -> TestResult {
-    for (extensions, listed) in [("'disco', 'mam'", true), ("'disco'", false)] {
+fn only_an_account_with_an_archive_lists_its_features() -> TestResult {
+    const ARCHIVE: [&str; 4] = [
+        "urn:xmpp:mam:2",
+        "urn:xmpp:mam:2#extended",
+        "urn:xmpp:mam:2#groupchat-field",
+        "urn:xmpp:sid:0",
+    ];
+    for (extensions, listed) in [("'disco', 'mam'", &ARCHIVE[..]), ("'disco'", &[])] {
         let suite = C2sSuite::with_extensions(extensions)?;
         suite.create_account("alice", PASSWORD)?;
         let mut alice = suite.connect("alice", PASSWORD, "desk")?;
-        let mut features = |target: &str| -> TestResult<Vec<String>> {
+        for (target, expected) in [("alice@localhost", listed), ("localhost", &[])] {
             alice.send(&format!("<iq type='get' to='{target}' id='info'><query xmlns='http://jabber.org/protocol/disco#info'/></iq>"))?;
             let reply = alice.receive()?;
             assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
-            Ok(reply
+            let features = reply
                 .child("http://jabber.org/protocol/disco#info", "query")?
                 .children
                 .iter()
                 .filter(|child| child.name == "feature")
-                .filter_map(|child| child.attribute("var").map(Into::into))
-                .collect())
-        };
-        let account = features("alice@localhost")?;
-        let server = features("localhost")?;
-        assert_eq!(
-            account.iter().any(|feature| feature == "urn:xmpp:sid:0"),
-            listed
-        );
-        assert!(!server.iter().any(|feature| feature == "urn:xmpp:sid:0"));
-        assert!(
-            !account
-                .iter()
-                .chain(&server)
-                .any(|feature| feature.starts_with("urn:xmpp:mam:")),
-            "{account:?} {server:?}"
-        );
+                .filter_map(|child| child.attribute("var"))
+                .filter(|feature| {
+                    feature.starts_with("urn:xmpp:mam:") || feature.starts_with("urn:xmpp:sid:")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(features, expected, "{extensions} {target}");
+        }
         alice.close()?;
     }
     Ok(())

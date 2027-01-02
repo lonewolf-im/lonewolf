@@ -43,10 +43,18 @@ fn the_byte_limit_has_a_range() -> TestResult {
 }
 
 #[test]
-fn only_the_account_lists_the_stanza_id_feature() -> TestResult {
+fn only_the_account_lists_the_archive_features() -> TestResult {
     let registry = enable("")?.map_err(|error| error.to_string())?;
     let discovery = registry.discovery();
-    assert_eq!(discovery.features(DiscoScope::Account), ["urn:xmpp:sid:0"]);
+    assert_eq!(
+        discovery.features(DiscoScope::Account),
+        [
+            "urn:xmpp:mam:2",
+            "urn:xmpp:mam:2#extended",
+            "urn:xmpp:mam:2#groupchat-field",
+            "urn:xmpp:sid:0",
+        ]
+    );
     assert!(discovery.features(DiscoScope::Server).is_empty());
     assert!(registry.archive().is_some());
     Ok(())

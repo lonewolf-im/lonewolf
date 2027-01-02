@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::io::Write;
 use std::num::NonZeroU64;
 use std::time::SystemTime;
 
@@ -8,13 +9,23 @@ pub use lonewolf_storage::archive::ArchiveId;
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_util::core_dispatcher::yield_to_runtime;
 use lonewolf_xmpp::jid::{Jid, JidError, JidRef};
-use lonewolf_xmpp::stanza::{RoutedStanza, StanzaRef};
+use lonewolf_xmpp::stanza::{BuildError, RoutedStanza, StanzaRef};
 
 use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, HandlerError};
 
 /// Qualifies the `<stanza-id/>` that an archive adds to its messages (XEP-0359).
 pub const STANZA_ID_NAMESPACE: &str = "urn:xmpp:sid:0";
+
+pub(crate) const ARCHIVE_ID_BYTES: usize = 36;
+
+pub(crate) fn id_text(
+    id: ArchiveId,
+    into: &mut [u8; ARCHIVE_ID_BYTES],
+) -> Result<&str, BuildError> {
+    write!(into.as_mut_slice(), "{id}").map_err(|_| BuildError::InvalidText)?;
+    std::str::from_utf8(into).map_err(|_| BuildError::InvalidText)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArchiveDirection {

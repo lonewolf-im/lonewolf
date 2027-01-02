@@ -33,6 +33,8 @@ pub(crate) fn destination_error<A: ChunkAllocator + Clone, R: ArenaRead>(
     }
     let target_domain = target.map(|to| to.domainpart());
     let source_domain = sender.map(AccountKey::domain);
+    let is_own_account =
+        || sender.is_some_and(|sender| target.is_none_or(|to| to.as_str() == sender.as_str()));
     let mut rejected = false;
     for domain in [
         source_domain,
@@ -45,8 +47,9 @@ pub(crate) fn destination_error<A: ChunkAllocator + Clone, R: ArenaRead>(
             registry.destination_rule(kind, payload.namespace(), payload.name())
         });
         rejected |= match rule {
-            Some(IqDestinationRule::SenderBare) => {
-                sender.is_none_or(|sender| target.is_some_and(|to| to.as_str() != sender.as_str()))
+            Some(IqDestinationRule::SenderBare) => !is_own_account(),
+            Some(IqDestinationRule::OwnAccount) => {
+                target_domain.is_none_or(|target| target == domain) && !is_own_account()
             }
             None => false,
         };

@@ -36,8 +36,8 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Message = RoutedStanza<GlobalChunkAllocator>;
 
 const LOCAL_DOMAIN: &str = "capulet.example";
-const JULIET: &str = "juliet@capulet.example";
-const NURSE: &str = "nurse@capulet.example";
+pub(super) const JULIET: &str = "juliet@capulet.example";
+pub(super) const NURSE: &str = "nurse@capulet.example";
 
 fn meta(entry: &StoredArchiveEntry) -> TestResult<AccountMeta<'_>> {
     AccountMeta::decode(&entry.meta).ok_or_else(|| "undecodable metadata".into())
@@ -59,24 +59,24 @@ fn children(entry: &StoredArchiveEntry) -> TestResult<Vec<String>> {
         .collect()
 }
 
-fn key(jid: &str) -> TestResult<AccountKey> {
+pub(super) fn key(jid: &str) -> TestResult<AccountKey> {
     let mut arena = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
     let jid = Jid::parse_in(jid, &mut arena)?;
     Ok(AccountKey::try_from(jid.resolve(&arena)?)?)
 }
 
-struct Rig {
-    storage: RedbStorage,
-    mam: Mam,
+pub(super) struct Rig {
+    pub(super) storage: RedbStorage,
+    pub(super) mam: Mam,
     _directory: tempfile::TempDir,
 }
 
 impl Rig {
-    fn new() -> TestResult<Self> {
+    pub(super) fn new() -> TestResult<Self> {
         Self::with_limits(BTreeMap::new())
     }
 
-    fn with_limits(limits: BTreeMap<Box<str>, MamLimits>) -> TestResult<Self> {
+    pub(super) fn with_limits(limits: BTreeMap<Box<str>, MamLimits>) -> TestResult<Self> {
         block_on(async {
             let directory = tempfile::tempdir()?;
             let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
@@ -112,10 +112,31 @@ impl Rig {
     /// Archives an accepted message as the server does: for its local sender, and for its local recipient when that is
     /// another account.
     fn route(&self, stanza: &Message) -> TestResult {
+        for (owner, entry) in self.prepare(stanza)? {
+            let outcomes = block_on(self.storage.append_archive(vec![entry]))
+                .map_err(|error| format!("{error:?}"))?;
+            for outcome in outcomes {
+                let report = match outcome {
+                    ArchiveAppend::Stored { evicted, .. } => ArchiveReport::Stored { evicted },
+                    ArchiveAppend::GuardMissing => ArchiveReport::NoAccount,
+                    ArchiveAppend::TooLarge => ArchiveReport::TooLarge,
+                };
+                ArchiveHandler::<GlobalChunkAllocator>::report(&self.mam, &owner, report);
+            }
+        }
+        Ok(())
+    }
+
+    /// The entries of a message with their owners. They carry no time of receipt.
+    pub(super) fn prepare(
+        &self,
+        stanza: &Message,
+    ) -> TestResult<Vec<(AccountKey, NewArchiveEntry)>> {
         let view = stanza.resolve()?;
         let from = view.from()?.ok_or("no sender")?;
         let to = view.to()?.ok_or("no recipient")?;
         let same_account = from.bare().as_str() == to.bare().as_str();
+        let mut entries = Vec::new();
         for (owner, direction, peer) in [
             (from, ArchiveDirection::Sent, to),
             (to, ArchiveDirection::Received, from),
@@ -147,18 +168,9 @@ impl Rig {
                 payload: entry.payload,
                 max_bytes: entry.max_bytes,
             };
-            let outcomes = block_on(self.storage.append_archive(vec![entry]))
-                .map_err(|error| format!("{error:?}"))?;
-            for outcome in outcomes {
-                let report = match outcome {
-                    ArchiveAppend::Stored { evicted, .. } => ArchiveReport::Stored { evicted },
-                    ArchiveAppend::GuardMissing => ArchiveReport::NoAccount,
-                    ArchiveAppend::TooLarge => ArchiveReport::TooLarge,
-                };
-                ArchiveHandler::<GlobalChunkAllocator>::report(&self.mam, &owner, report);
-            }
+            entries.push((owner, entry));
         }
-        Ok(())
+        Ok(entries)
     }
 
     fn entries(&self, archive: &str) -> TestResult<Vec<StoredArchiveEntry>> {
@@ -197,12 +209,12 @@ impl Rig {
         Ok((self.entries(JULIET)?.len(), self.entries(NURSE)?.len()))
     }
 
-    fn samples(&self) -> TestResult<Vec<String>> {
+    pub(super) fn samples(&self) -> TestResult<Vec<String>> {
         metrics::samples(&self.mam.metrics)
     }
 }
 
-fn byte_limit(bytes: u64) -> TestResult<BTreeMap<Box<str>, MamLimits>> {
+pub(super) fn byte_limit(bytes: u64) -> TestResult<BTreeMap<Box<str>, MamLimits>> {
     let limits = MamLimits {
         max_archive_bytes: NonZeroU64::new(bytes).ok_or("limit")?,
     };

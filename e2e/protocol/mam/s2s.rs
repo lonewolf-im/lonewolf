@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{HELLO, stamp, stanza_id, stored_ids};
+use super::{HELLO, MAM, condition, forbidden, request, stamp, stanza_id, stored_ids};
 use crate::support::federation::single::{SingleServer, authenticated};
 use crate::support::federation::workflow::ACCOUNTS;
 use crate::support::federation::{FederatedPair, PairOptions};
@@ -163,4 +163,69 @@ fn an_error_to_another_server_does_not_show_whether_the_recipient_exists() -> Te
     pair.stop()?;
     assert_eq!(stored_ids(&mut pair.b, &format!("{bn}@{bd}"))?.len(), 1);
     Ok(())
+}
+
+#[test]
+fn another_server_reads_no_archive() -> TestResult {
+    let mut server = SingleServer::start_bidirectional_with_extensions("", "'disco', 'mam'")?;
+    let mut peer = authenticated(&server)?;
+    server.suite.create_account("alice", PASSWORD)?;
+    let mut alice = server.suite.connect("alice", PASSWORD, "phone")?;
+    alice.send(&format!(
+        "<message type='chat' to='alice@a.test/phone' id='m1'>{HELLO}</message>"
+    ))?;
+    stanza_id(&alice.receive()?, "alice@a.test")?;
+    for from in ["b.test", "alice@b.test", "alice@b.test/phone"] {
+        for to in [
+            "alice@a.test",
+            "nobody@a.test",
+            "alice@a.test/phone",
+            "nobody@a.test/phone",
+        ] {
+            let attributes = format!(" from='{from}' to='{to}'");
+            let get = |name: &str| {
+                format!("<iq type='get' id='query'{attributes}><{name} xmlns='{MAM}'/></iq>")
+            };
+            let expected = forbidden(from, to).replacen("jabber:client", "jabber:server", 1);
+            for query in [
+                request("query", &attributes, ""),
+                get("query"),
+                get("metadata"),
+            ] {
+                peer.send(&query)?;
+                peer.receive()?
+                    .assert_xml(&expected)
+                    .map_err(|error| format!("{query}: {error}"))?;
+            }
+        }
+    }
+    alice.close()?;
+    drop(peer);
+    server.stop()
+}
+
+#[test]
+fn a_query_for_an_archive_on_another_server_reaches_it() -> TestResult {
+    let (ad, an, bd, bn) = ACCOUNTS;
+    let mut pair = FederatedPair::start(
+        ad,
+        bd,
+        PairOptions {
+            a_extensions: "'mam'".into(),
+            b_extensions: "'mam'".into(),
+            ..PairOptions::default()
+        },
+    )?;
+    pair.a.create_account(an, PASSWORD)?;
+    pair.b.create_account(bn, PASSWORD)?;
+    let mut a = pair.a.connect(an, PASSWORD, "desk")?;
+    for to in [format!("{bn}@{bd}"), format!("nobody@{bd}")] {
+        a.send(&request("query", &format!(" to='{to}'"), ""))?;
+        let reply = a.receive()?;
+        assert_eq!(condition(&reply)?, "forbidden");
+        assert_eq!(reply.attribute("from"), Some(&*to));
+    }
+    assert!(!pair.a.scrape_metrics()?.contains("lonewolf_mam_queries"));
+    a.close()?;
+    pair.stop()
 }

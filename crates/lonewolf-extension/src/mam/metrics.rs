@@ -4,9 +4,11 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lonewolf_xmpp::stanza::StanzaErrorCondition;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::DescriptorEncoder;
 
+use crate::delivery::HandlerError;
 use crate::metrics::{encode_counter, label};
 
 label! {
@@ -47,20 +49,42 @@ label! {
     }
 }
 
+impl From<&HandlerError> for QueryOutcome {
+    fn from(error: &HandlerError) -> Self {
+        match error.condition() {
+            StanzaErrorCondition::Forbidden => Self::Forbidden,
+            StanzaErrorCondition::ItemNotFound => Self::NotFound,
+            StanzaErrorCondition::BadRequest | StanzaErrorCondition::PolicyViolation => {
+                Self::Invalid
+            }
+            StanzaErrorCondition::FeatureNotImplemented => Self::Unsupported,
+            _ => Self::Failed,
+        }
+    }
+}
+
 const NO_LABELS: [(&str, &str); 0] = [];
 
 /// The samples of every host of the server together.
 #[derive(Default)]
 pub(super) struct MamMetrics {
     messages: [AtomicU64; Outcome::ALL.len()],
-    pub(super) queries: [[AtomicU64; QueryOutcome::ALL.len()]; QueryKind::ALL.len()],
-    pub(super) results: AtomicU64,
+    queries: [[AtomicU64; QueryOutcome::ALL.len()]; QueryKind::ALL.len()],
+    results: AtomicU64,
     removed_entries: [AtomicU64; RemovalReason::ALL.len()],
 }
 
 impl MamMetrics {
     pub(super) fn message(&self, outcome: Outcome) {
         self.messages[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn query(&self, kind: QueryKind, outcome: QueryOutcome) {
+        self.queries[kind as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn returned(&self, results: usize) {
+        self.results.fetch_add(results as u64, Ordering::Relaxed);
     }
 
     pub(super) fn removed(&self, reason: RemovalReason, entries: u32) {

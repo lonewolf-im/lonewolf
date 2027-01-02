@@ -30,6 +30,7 @@ use crate::router::{Admitted, Router, RouterHandle};
 use crate::stages::Stage;
 use crate::stages::message::DeliveryOutcome;
 
+mod destination;
 mod iq;
 mod iq_query;
 mod message;
